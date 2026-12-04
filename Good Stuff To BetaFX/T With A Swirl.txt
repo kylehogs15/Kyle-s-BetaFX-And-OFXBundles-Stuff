@@ -1,0 +1,156 @@
+/* 
+=========================
+T With A Swirl (; # = Default)
+=========================
+KFLOAT0 = Twirl Degree (0 to 10; 2)
+KFLOAT1 = Twirl Angle (-360 to 360; 90)
+KFLOAT2 = Twirl Size (0 to 500; 100)
+KFLOAT3 = Position X (-100 to 100; 0)
+KFLOAT4 = Position Y (-100 to 100; 0)
+KFLOAT5 = Edges (-2, -1, 0, 1, 2; 0)
+(Clamped, Tiled, Transparent, Mirrored, AVS Wave)
+=========================
+*/
+
+float width  = (float)p_Width;
+float height = (float)p_Height;
+
+float maxX = fmax(width - 1.0f, 0.0f);
+float maxY = fmax(height - 1.0f, 0.0f);
+
+int edgeMode = clamp((int)floor(kFloat5 + 0.5f), -2, 2);
+
+float2 screenCenter = (float2)(width * 0.5f, height * 0.5f);
+
+float posX = clamp(kFloat3, -100.0f, 100.0f) / 100.0f;
+float posY = clamp(kFloat4, -100.0f, 100.0f) / 100.0f;
+
+/* -100 = left / bottom edge, 0 = middle, 100 = right / top edge */
+float2 center = screenCenter + (float2)(
+    posX * width * 0.5f,
+    posY * height * 0.5f
+);
+
+float2 pos = (float2)((float)x, (float)y);
+float2 delta = pos - center;
+
+float radius = length(delta);
+
+/* Size 100 = center-to-corner distance */
+float size = clamp(kFloat2, 0.0f, 500.0f) / 100.0f;
+float twirlRadius = length(screenCenter) * size;
+
+float r = clamp(radius / fmax(twirlRadius, 0.001f), 0.0f, 1.0f);
+
+float soften = clamp(kFloat0, -10.0f, 10.0f);
+float falloffPower = 1.0f;
+
+if (soften > 0.0f) {
+    falloffPower = fmax(soften, 1.0f);
+}
+
+float falloff = pow(fmax(1.0f - r, 0.0f), falloffPower);
+falloff *= (r < 1.0f && size > 0.0f) ? 1.0f : 0.0f;
+
+float strength = -kFloat1 * 0.01745329252f;
+float angle = strength * falloff;
+
+float s = sin(angle);
+float c = cos(angle);
+
+float2 rotated = (float2)(
+    delta.x * c - delta.y * s,
+    delta.x * s + delta.y * c
+);
+
+float2 samplePos = center + rotated;
+
+if (edgeMode == 0)
+{
+    /* Transparent */
+    if (samplePos.x < 0.0f ||
+        samplePos.y < 0.0f ||
+        samplePos.x >= width ||
+        samplePos.y >= height)
+    {
+        kOutput = (float4)(0.0f);
+    }
+    else
+    {
+        kReadIndex = samplePos;
+        kRead();
+    }
+}
+else
+{
+    if (edgeMode == -1)
+    {
+        /* Tiled */
+        samplePos.x -= width * floor(samplePos.x / fmax(width, 1.0f));
+        samplePos.y -= height * floor(samplePos.y / fmax(height, 1.0f));
+    }
+    else if (edgeMode == 1)
+    {
+        /* Mirrored */
+        float periodX = fmax(2.0f * maxX, 1.0f);
+        float periodY = fmax(2.0f * maxY, 1.0f);
+
+        samplePos.x -= periodX * floor(samplePos.x / periodX);
+        samplePos.y -= periodY * floor(samplePos.y / periodY);
+
+        if (samplePos.x > maxX)
+        {
+            samplePos.x = periodX - samplePos.x;
+        }
+
+        if (samplePos.y > maxY)
+        {
+            samplePos.y = periodY - samplePos.y;
+        }
+    }
+    else if (edgeMode == 2 && size > 0.0f && kFloat1 != 0.0f)
+    {
+        /* AVS Wave style stretch on all four sides (no loops) */
+        float marginX = maxX * 0.08f;
+        float marginY = maxY * 0.08f;
+
+        /* Starts at half speed like Wave, then keeps stretching
+           so far-away samples never reach a hard clamp */
+        float kx = 2.0f * marginX;
+        float ky = 2.0f * marginY;
+
+        /* Left and right */
+        if (samplePos.x < marginX)
+        {
+            samplePos.x = marginX * kx
+                        / fmax(kx + marginX - samplePos.x, 0.001f);
+        }
+        else if (samplePos.x > maxX - marginX)
+        {
+            samplePos.x = maxX - marginX * kx
+                        / fmax(kx + samplePos.x - maxX + marginX, 0.001f);
+        }
+
+        /* Top and bottom */
+        if (samplePos.y < marginY)
+        {
+            samplePos.y = marginY * ky
+                        / fmax(ky + marginY - samplePos.y, 0.001f);
+        }
+        else if (samplePos.y > maxY - marginY)
+        {
+            samplePos.y = maxY - marginY * ky
+                        / fmax(ky + samplePos.y - maxY + marginY, 0.001f);
+        }
+    }
+
+    /* Mode -2 only needs this clamp; it also keeps other modes in bounds */
+    samplePos.x = clamp(samplePos.x, 0.0f, maxX);
+    samplePos.y = clamp(samplePos.y, 0.0f, maxY);
+
+    kReadIndex = samplePos;
+    kRead();
+}
+/*
+Go to top of the script to see the parameters and linking values
+*/
