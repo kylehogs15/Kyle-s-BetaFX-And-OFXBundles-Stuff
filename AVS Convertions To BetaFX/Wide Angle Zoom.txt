@@ -1,0 +1,126 @@
+// Wide Angle Zoom (AVS-style) for BetaFX Custom OpenCL Kernel
+// kFloat0 = perspective, 0..100  (0 = flat/no effect, 100 = deepest)
+//
+// The image shrinks onto a flat "back wall" in the center: a plain
+// rectangle with straight edges and square corners, with a small
+// rounded-rectangle bulge in the middle. Around it, every pixel looks straight back along its
+// ray to the screen center, so the walls are straight radial streaks of the
+// image's border pixels. Right at the back wall's edge, a thin band of the
+// image is stretched over the start of the walls (like AVS Wave's Default
+// edges), easing smoothly into the streaks. The walls get softer toward the
+// screen border.
+
+float t = clamp(kFloat0, 0.0f, 100.0f) * 0.01f;   // perspective 0..1
+
+// ---- tweakables ----
+float bulgeAmt   = 0.60f * t;   // bulge strength: center magnified up to
+                                // 1/(1-bulgeAmt) = 2.5x at perspective 100
+float bulgeSize  = 0.50f;       // bulge half-size, as a fraction of the
+                                // back wall's half-size
+float bulgeSquare = 10.0f;      // bulge shape: 2 = oval, 4 = rounded
+                                // rectangle, 8+ = nearly square corners
+float stretch    = 0.30f;       // edge stretch: this much of the image
+                                // (fraction of its half-size) is stretched
+                                // to twice its size across the back wall's
+                                // edge before the streaks start. 0 = none.
+float soft       = 0.75f;       // softness on the back wall, in pixels
+float wallSoft   = 3.00f;       // extra softness at the screen border, in
+                                // pixels at 1280 wide (0 = sharp walls)
+// --------------------
+
+float2 src;
+float blur = soft;
+
+if (t < 0.0001f) {
+    // no perspective: pass the source straight through
+    src = (float2)((float)x, (float)y);
+} else {
+    // pixel position in -1..1 (screen center = 0,0)
+    float ux = (((float)x + 0.5f) / (float)p_Width)  * 2.0f - 1.0f;
+    float uy = (((float)y + 0.5f) / (float)p_Height) * 2.0f - 1.0f;
+
+    // back wall half-size: 1.0 at perspective 0 -> 0.4 at perspective 100
+    float s = 1.0f - 0.6f * t;
+
+    // R = box radius in image units: 1 on the back wall's edge
+    float hb = fmax(fmax(fabs(ux), fabs(uy)), 1e-6f);
+    float R  = hb / s;
+
+    // ---- bulge: rounded rectangle, same shape as the back wall, smooth
+    // rim (no ring). Superellipse: bulgeSquare 2 = oval, bigger = squarer.
+    float dx  = fabs(ux) / s;
+    float dy  = fabs(uy) / s;
+    float bn  = fmax(bulgeSquare, 2.0f);
+    float u   = pow(pow(dx, bn) + pow(dy, bn), 1.0f / bn)
+              / fmax(bulgeSize, 1e-3f);
+    float f   = 1.0f;
+    if (u < 1.0f) {
+        float g = 1.0f - u * u;
+        f = 1.0f - bulgeAmt * g * g;
+    }
+
+    // ---- edge stretch, then clamp to the border (streaks) ----
+    // image radius rs: equal to R inside, then from 1-m to 1+m it eases
+    // (same slope at both ends, so no seams) onto 1-m..1, then stays at 1
+    float m  = fmax(fmin(stretch, 0.5f), 0.0f);
+    float rs = R;
+    if (m > 0.0f && R > 1.0f - m) {
+        float q = fmin((R - (1.0f - m)) / (2.0f * m), 1.0f);
+        rs = 1.0f - m + m * (2.0f * q - q * q);
+    } else if (m <= 0.0f) {
+        rs = fmin(R, 1.0f);
+    }
+
+    // straight ray from the center: same direction, image radius rs
+    float scl = f * rs / R / s;
+    float sx = ux * scl;
+    float sy = uy * scl;
+
+    // walls get softer toward the screen border
+    float wallT = clamp((R - 1.0f) / fmax(1.0f / s - 1.0f, 1e-3f), 0.0f, 1.0f);
+    blur = soft + wallSoft * wallT * ((float)p_Width / 1280.0f);
+
+    // back to pixel coordinates
+    src = (float2)((sx * 0.5f + 0.5f) * (float)p_Width  - 0.5f,
+                   (sy * 0.5f + 0.5f) * (float)p_Height - 0.5f);
+}
+
+// 4 diagonal taps (a small blur), each one bilinear-filtered
+float4 acc = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
+
+for (int o = 0; o < 4; o++) {
+    float ox = ((o & 1) ? 1.0f : -1.0f) * blur;
+    float oy = ((o & 2) ? 1.0f : -1.0f) * blur;
+
+    float px = clamp(src.x + ox, 0.0f, (float)(p_Width  - 1));
+    float py = clamp(src.y + oy, 0.0f, (float)(p_Height - 1));
+
+    float x0 = floor(px);
+    float y0 = floor(py);
+    float x1 = fmin(x0 + 1.0f, (float)(p_Width  - 1));
+    float y1 = fmin(y0 + 1.0f, (float)(p_Height - 1));
+    float fx = px - x0;
+    float fy = py - y0;
+
+    kReadIndex = (float2)(x0, y0);
+    kRead();
+    float4 c00 = kOutput;
+
+    kReadIndex = (float2)(x1, y0);
+    kRead();
+    float4 c10 = kOutput;
+
+    kReadIndex = (float2)(x0, y1);
+    kRead();
+    float4 c01 = kOutput;
+
+    kReadIndex = (float2)(x1, y1);
+    kRead();
+    float4 c11 = kOutput;
+
+    float4 top = c00 + (c10 - c00) * fx;
+    float4 bot = c01 + (c11 - c01) * fx;
+    acc += top + (bot - top) * fy;
+}
+
+kOutput = acc * 0.25f;
