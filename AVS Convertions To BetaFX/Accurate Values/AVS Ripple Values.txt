@@ -1,4 +1,5 @@
-KFLOAT0: 4.55
-KFLOAT1: 42.00
-KFLOAT2: 32.00
-KFLOAT3: 50.00
+Omega - KFLOAT0: 30.00
+Speed - KFLOAT1: 10.00
+Offset - KFLOAT2: 0.00 [0 to 100]
+Strength - KFLOAT3: 50.00
+KFLOAT4: 0 to 1 = Rendered/Preview Mode
