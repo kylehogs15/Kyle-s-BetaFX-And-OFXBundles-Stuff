@@ -1,6 +1,15 @@
-float omega = clamp(kFloat0, 1.0f, 100.0f);
-float speed = clamp(kFloat1, -100.0f, 100.0f);
-float offset = clamp(kFloat2, 0.0f, 100.0f);
+// AVS Ripple
+// kFloat0 = Omega    [1 to 100]    default 30   (number of ripple rings)
+// kFloat1 = Speed    [-100 to 100] default 10   (+ outward, - inward)
+// kFloat2 = Offset   [0 to 100]    default 0    (shifts position along the rings)
+// kFloat3 = Strength [0 to 100]    default 50   (ripple amount)
+// kFloat4 = Mode     [0 to 1]      default 0    (0 = Rendered, 1 = Preview)
+
+float omega    = clamp(kFloat0, 1.0f, 100.0f);
+float speed    = clamp(kFloat1, -100.0f, 100.0f);
+float offset   = clamp(kFloat2, 0.0f, 100.0f);
+float strength = clamp(kFloat3, 0.0f, 100.0f);
+int   mode     = (int)round(clamp(kFloat4, 0.0f, 1.0f)); // 0 = Rendered, 1 = Preview
 
 // Image center
 float2 center = (float2)(
@@ -16,19 +25,26 @@ float2 delta = (pos - center) / scale;
 float radius = length(delta);
 float2 direction = delta / fmax(radius, 0.00001f);
 
-// Ripple controls
-float frequency = omega * 0.65f;
-float phase = kTime * speed * 0.15f
-            + offset * 0.15f;
+// Mode: Rendered = normal strength, Preview = stronger ripple (capped at max)
+float modeStrength = (mode == 1) ? 1.5f : 1.0f;
 
-// Circular wave
+// Ripple controls
+// Slider values are rescaled so the defaults (Omega 30, Speed 10, Offset 0)
+// reproduce the original look (old Omega 4.55, Speed 42, Offset 32).
+float frequency = omega * (4.55f / 30.0f) * 0.65f;
+
+// Speed: -100 to 100 (positive = outward, negative = inward)
+float phase = kTime * (speed * 4.2f) * 0.15f
+            + (32.0f + offset) * 0.15f;
+
+// Circular ripple wave
 float wave = sin(
     radius * frequency * 6.2831853f - phase
 );
 
-// Radial displacement
-float strength = 0.055f;
-float displacement = wave * strength;
+// Adjustable ripple strength
+float amplitude = fmin(strength * modeStrength, 100.0f) * 0.0011f;
+float displacement = wave * amplitude;
 
 // Warp source coordinates
 float2 uv = pos + direction * displacement * scale;
@@ -41,7 +57,7 @@ float2 size = (float2)(
 
 float2 period = size * 2.0f;
 
-// Repeat and reflect coordinates
+// Repeat and reflect coordinates (mirror tiling)
 float2 mirrored = uv - period * floor(uv / period);
 mirrored = size - fabs(mirrored - size);
 
