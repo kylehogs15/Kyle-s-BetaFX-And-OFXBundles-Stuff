@@ -1,0 +1,40 @@
+// Mega Photo Ripple (16:9 locked, tiled edges)
+// kFloat0 = Speed (-100 to 100)
+//  -100 = stopped
+//     0 = default speed (like the reference video)
+//   100 = fast forward (8x)
+
+float W = (float)p_Width;
+float H = (float)p_Height;
+
+// Speed mapping
+float s = clamp(kFloat0, -100.0f, 100.0f);
+float speed = (s >= 0.0f) ? (1.0f + s * 0.07f)     // 0 -> 1x, 100 -> 8x
+                          : (1.0f + s * 0.01f);    // -100 -> 0 (frozen)
+float t = kTime * 8.0f * speed;
+
+// Frame-normalized coords centred on the middle
+float U = (float)x / W - 0.5f;
+float V = (float)y / H - 0.5f;
+float r = sqrt(U * U + V * V) + 1e-6f;
+
+// Concentric ripple travelling outward
+float amp  = 0.0148f;
+float wave = 6.2831853f / 0.1264f;
+float d = amp * sin(r * wave - t);
+
+// Slight bulge
+float bulge = 1.0f + 0.036f * r * r;
+
+float su = U * bulge - d * U / r;
+float sv = V * bulge - d * V / r;
+
+float sx = (su + 0.5f) * W;
+float sy = (sv + 0.5f) * H;
+
+// Tile (wrap around) at the borders
+sx = sx - W * floor(sx / W);
+sy = sy - H * floor(sy / H);
+
+kReadIndex = (float2)(clamp(sx, 0.0f, W - 1.0f), clamp(sy, 0.0f, H - 1.0f));
+kRead();
