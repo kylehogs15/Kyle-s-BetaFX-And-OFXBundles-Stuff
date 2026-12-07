@@ -1,0 +1,224 @@
+// VERDE  -  method by verde
+// BetaFX Custom OpenCL Kernel
+//
+// kFloat0 = progress, 0 to 1. Keyframe 0 at the first frame of the move and 1 at the last (linear).
+//           The original move is 300 frames (5 s at 60 fps): progress = frame / 299.
+// kFloat1 = motion blur, 0 to 1 (set the slider to 0.50). Centered shutter, so it never lags.
+//           1.0 = a full frame of motion (360 deg shutter), 0.5 = 180 deg shutter.
+//
+// The camera is rebuilt as S_WarpPerspective: Shift Orig -> Swing -> Latitude (tilt) -> Z Dist ->
+// Roll (screen space, after the perspective), Wrap = Tile/Tile, Wrap Above Horizon = on, Filter = on.
+// Every key below was tracked from the reference video, frame by frame.
+
+const int   vNK = 100;      // keys in the table (evenly spaced over the move)
+const int   vNS = 8;      // samples per pixel (motion blur + antialiasing)
+const int   vNT = 6;      // filter taps along the stretch direction
+const float vShut = 0.5f;  // shutter in frames when kFloat1 = 1
+const float vFadeLo = 0.35f;  // distant-tile filtering (tile heights per pixel)
+const float vFadeHi = 1.2f;
+
+// key table: roll, latitude, swing (degrees), z dist, shift x, shift y (frame heights)
+const float vKey[6 * 100] = {
+    // roll
+    0.1048f, -0.2712f, 0.3379f, 1.4584f, 2.8514f, 6.7621f, 10.3225f, 11.7982f,
+    12.6909f, 13.7953f, 15.6212f, 19.0960f, 22.6158f, 25.5589f, 27.8121f, 29.0268f,
+    29.5885f, 30.3518f, 32.3011f, 34.9664f, 37.4423f, 39.6745f, 41.5793f, 43.1607f,
+    44.5058f, 45.8851f, 47.2381f, 48.6895f, 50.4624f, 52.2287f, 53.9875f, 55.9934f,
+    57.6556f, 59.4600f, 61.4397f, 63.1185f, 65.0262f, 67.0016f, 69.0024f, 70.4865f,
+    72.3558f, 74.2473f, 76.4255f, 78.0913f, 79.6269f, 81.5898f, 82.9626f, 85.8778f,
+    87.6473f, 88.6512f, 89.8180f, 90.7364f, 91.8478f, 89.9568f, 84.4644f, 81.8792f,
+    80.4316f, 78.5010f, 76.8583f, 75.1998f, 73.2844f, 70.8844f, 69.3160f, 67.0339f,
+    65.1802f, 63.5753f, 61.4125f, 59.7489f, 58.1021f, 56.3177f, 54.5418f, 52.5869f,
+    50.8310f, 48.9045f, 47.0393f, 45.2653f, 43.4360f, 41.3902f, 39.6229f, 37.7018f,
+    35.8437f, 33.9251f, 32.0001f, 30.1616f, 28.3090f, 26.6326f, 24.3103f, 22.4369f,
+    20.8935f, 18.4191f, 17.0486f, 15.4544f, 12.4624f, 9.5316f, 8.5709f, 4.0186f,
+    -1.1683f, -4.8565f, -10.8132f, -17.7764f,
+    // latitude
+    0.0108f, -0.0388f, -0.1606f, -0.3544f, -0.6340f, -0.9934f, -1.4208f, -1.9398f,
+    -2.5213f, -3.1891f, -3.9952f, -4.7656f, -5.5835f, -6.4669f, -7.4790f, -8.5925f,
+    -9.8927f, -11.2576f, -12.5628f, -13.9184f, -15.2868f, -16.8115f, -18.4114f, -20.1453f,
+    -21.9528f, -23.8418f, -25.7773f, -27.7749f, -29.8047f, -31.9505f, -34.1985f, -36.3814f,
+    -38.7375f, -41.1365f, -43.2191f, -45.5443f, -47.4778f, -49.1835f, -51.4698f, -53.2028f,
+    -54.8290f, -56.6995f, -59.0786f, -61.2553f, -63.5789f, -66.4287f, -69.2751f, -73.3591f,
+    -76.3565f, -79.5188f, -84.8774f, -87.5180f, -84.9722f, -80.6736f, -77.3245f, -74.1245f,
+    -70.9682f, -68.0217f, -65.4209f, -62.3573f, -59.4214f, -56.1576f, -54.0180f, -50.9862f,
+    -48.7636f, -46.4397f, -43.8358f, -42.1972f, -39.5522f, -36.9915f, -34.6472f, -32.4625f,
+    -30.4380f, -28.3194f, -26.2503f, -24.1905f, -22.2688f, -20.4697f, -18.7059f, -17.0372f,
+    -15.4162f, -13.9181f, -12.4546f, -11.0872f, -9.7921f, -8.5462f, -7.4355f, -6.3885f,
+    -5.3817f, -4.4935f, -3.6544f, -2.9148f, -2.2831f, -1.7239f, -1.2152f, -0.7967f,
+    -0.4554f, -0.2264f, -0.0601f, 0.0202f,
+    // swing
+    -0.1111f, 2.0528f, 3.2291f, 3.8922f, 4.2835f, 2.1549f, 0.3756f, 0.6834f,
+    1.5726f, 2.2602f, 2.2131f, 0.5124f, -1.2354f, -2.3976f, -2.8670f, -2.3190f,
+    -1.1025f, -0.0827f, -0.2708f, -1.1713f, -1.8768f, -2.3590f, -2.5006f, -2.3210f,
+    -1.9174f, -1.5307f, -1.1366f, -0.8265f, -0.8399f, -0.8441f, -0.8186f, -1.0050f,
+    -0.8120f, -0.7102f, -0.7719f, -0.7220f, -0.7618f, -0.7914f, -0.8149f, -0.8365f,
+    -0.8571f, -0.8647f, -0.8650f, -0.8751f, -0.8752f, -0.8683f, -0.8634f, -0.8777f,
+    -0.9005f, -0.9463f, -1.0140f, -0.8586f, -0.3216f, -0.0551f, -0.0475f, -0.0446f,
+    -0.0419f, -0.0429f, -0.0460f, -0.0495f, -0.0531f, -0.0579f, -0.0602f, -0.0554f,
+    -0.0481f, -0.0898f, -0.2076f, -0.3978f, -0.5872f, -0.7175f, -0.8126f, -0.7225f,
+    -0.7890f, -0.6899f, -0.6553f, -0.6839f, -0.6668f, -0.4399f, -0.4889f, -0.3867f,
+    -0.3412f, -0.2484f, -0.1456f, -0.1352f, -0.1104f, -0.2652f, 0.2215f, 0.2596f,
+    -0.0301f, 0.6078f, 0.1374f, -0.1109f, 1.0387f, 2.1278f, 1.2484f, 3.9602f,
+    7.3064f, 9.1506f, 13.2666f, 18.3909f,
+    // z dist
+    0.9999f, 1.0075f, 1.0293f, 1.0651f, 1.1144f, 1.1764f, 1.2509f, 1.3375f,
+    1.4359f, 1.5444f, 1.6630f, 1.7927f, 1.9311f, 2.0794f, 2.2351f, 2.3984f,
+    2.5691f, 2.7464f, 2.9303f, 3.1183f, 3.3129f, 3.5095f, 3.7118f, 3.9148f,
+    4.1230f, 4.3317f, 4.5457f, 4.7575f, 4.9704f, 5.1802f, 5.3883f, 5.6042f,
+    5.8264f, 6.0476f, 6.2667f, 6.4415f, 6.6357f, 6.8102f, 6.9552f, 7.0914f,
+    7.2017f, 7.2656f, 7.2883f, 7.3212f, 7.2711f, 7.2070f, 7.0462f, 6.7894f,
+    6.6705f, 7.1267f, 9.2879f, 10.9651f, 10.1382f, 9.3891f, 9.3826f, 9.4635f,
+    9.5446f, 9.6542f, 9.7392f, 9.8390f, 9.8333f, 9.7686f, 9.6945f, 9.6203f,
+    9.6035f, 9.4794f, 9.2718f, 9.1030f, 8.9162f, 8.6999f, 8.4553f, 8.1979f,
+    7.9262f, 7.6428f, 7.3453f, 7.0390f, 6.7214f, 6.3957f, 6.0643f, 5.7282f,
+    5.3898f, 5.0497f, 4.7122f, 4.3773f, 4.0478f, 3.7259f, 3.4123f, 3.1097f,
+    2.8203f, 2.5453f, 2.2870f, 2.0468f, 1.8265f, 1.6286f, 1.4543f, 1.3056f,
+    1.1839f, 1.0916f, 1.0304f, 1.0015f,
+    // shift x
+    -0.0000f, -0.0222f, -0.0887f, -0.1995f, -0.3544f, -0.5537f, -0.7974f, -1.0852f,
+    -1.4172f, -1.7935f, -2.2140f, -2.6795f, -3.1901f, -3.7450f, -4.3431f, -4.9854f,
+    -5.6710f, -6.4002f, -7.1753f, -7.9965f, -8.8616f, -9.7716f, -10.7250f, -11.7207f,
+    -12.7607f, -13.8443f, -14.9712f, -16.1429f, -17.3608f, -18.6229f, -19.9302f, -21.2867f,
+    -22.6229f, -23.8861f, -25.1397f, -26.3924f, -27.6451f, -28.8991f, -30.1598f, -31.3933f,
+    -32.6434f, -33.8986f, -35.1629f, -36.4100f, -37.6478f, -38.9153f, -40.1519f, -41.4187f,
+    -42.6792f, -43.9718f, -45.1162f, -46.3111f, -47.7200f, -49.0475f, -50.2251f, -51.4634f,
+    -52.7339f, -53.9872f, -55.2558f, -56.5177f, -57.7680f, -58.9885f, -60.2712f, -61.4985f,
+    -62.7501f, -64.0184f, -65.2507f, -66.5282f, -67.8559f, -69.1763f, -70.4539f, -71.6900f,
+    -72.8873f, -74.0367f, -75.1437f, -76.2085f, -77.2304f, -78.2083f, -79.1445f, -80.0371f,
+    -80.8867f, -81.6936f, -82.4572f, -83.1784f, -83.8566f, -84.4921f, -85.0839f, -85.6333f,
+    -86.1405f, -86.6038f, -87.0251f, -87.4035f, -87.7385f, -88.0308f, -88.2808f, -88.4876f,
+    -88.6517f, -88.7732f, -88.8516f, -88.8873f,
+    // shift y
+    -0.0000f, 0.0030f, 0.0120f, 0.0268f, 0.0473f, 0.0735f, 0.1051f, 0.1420f,
+    0.1842f, 0.2315f, 0.2837f, 0.3409f, 0.4027f, 0.4693f, 0.5403f, 0.6156f,
+    0.6952f, 0.7792f, 0.8671f, 0.9588f, 1.0544f, 1.1533f, 1.2563f, 1.3629f,
+    1.4726f, 1.5869f, 1.7042f, 1.8255f, 1.9504f, 2.0778f, 2.2094f, 2.3465f,
+    2.4941f, 2.6483f, 2.8013f, 2.9376f, 3.0815f, 3.2104f, 3.3393f, 3.4403f,
+    3.5225f, 3.5738f, 3.6146f, 3.6290f, 3.5870f, 3.5464f, 3.4150f, 3.2803f,
+    3.1663f, 3.0271f, 2.7782f, 2.0954f, 0.8504f, 0.0967f, 0.0916f, 0.1979f,
+    0.3101f, 0.4665f, 0.6410f, 0.7901f, 0.8801f, 0.9229f, 1.0525f, 1.1413f,
+    1.3055f, 1.4302f, 1.4979f, 1.6290f, 1.7377f, 1.8440f, 1.9514f, 2.0625f,
+    2.1734f, 2.2840f, 2.3935f, 2.5027f, 2.6096f, 2.7141f, 2.8160f, 2.9144f,
+    3.0098f, 3.1019f, 3.1905f, 3.2751f, 3.3558f, 3.4326f, 3.5052f, 3.5733f,
+    3.6368f, 3.6957f, 3.7498f, 3.7989f, 3.8430f, 3.8819f, 3.9154f, 3.9436f,
+    3.9661f, 3.9829f, 3.9938f, 3.9989f
+};
+
+float vW  = (float)p_Width;
+float vH  = (float)p_Height;
+float vCx = (vW - 1.0f) * 0.5f;
+float vCy = (vH - 1.0f) * 0.5f;
+float vP    = clamp(kFloat0, 0.0f, 1.0f);
+float vBlur = clamp(kFloat1, 0.0f, 1.0f);
+float vYd   = (vH - 1.0f) - (float)y;   // OFX rows run bottom-up; the tracked camera is top-down
+float vJ    = (vP > 0.0f && vP < 1.0f) ? 1.0f : 0.0f;  // keep the untouched end frames pixel-exact
+
+float4 vAcc  = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
+float4 vMean = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
+int vHaveMean = 0;
+
+for (int vi = 0; vi < vNS; vi++) {
+    float vf  = ((float)vi + 0.5f) / (float)vNS;
+    float vFi = vP * 299.0f + (vf - 0.5f) * vBlur * vShut;
+
+    // Catmull-Rom through the keys
+    float vX  = clamp(vFi / 299.0f, 0.0f, 1.0f) * (float)(vNK - 1);
+    int   vI1 = min((int)floor(vX), vNK - 2);
+    float vT  = vX - (float)vI1;
+    int   vI0 = max(vI1 - 1, 0);
+    int   vI2 = vI1 + 1;
+    int   vI3 = min(vI1 + 2, vNK - 1);
+    float vT2 = vT * vT;
+    float vT3 = vT2 * vT;
+    float vPrm[6];
+    for (int vc = 0; vc < 6; vc++) {
+        float k0 = vKey[vc * vNK + vI0];
+        float k1 = vKey[vc * vNK + vI1];
+        float k2 = vKey[vc * vNK + vI2];
+        float k3 = vKey[vc * vNK + vI3];
+        vPrm[vc] = 0.5f * ((2.0f * k1) + (-k0 + k2) * vT + (2.0f * k0 - 5.0f * k1 + 4.0f * k2 - k3) * vT2
+                           + (-k0 + 3.0f * k1 - 3.0f * k2 + k3) * vT3);
+    }
+    float vCr = cos(radians(vPrm[0]));
+    float vSr = sin(radians(vPrm[0]));
+    float vCL = cos(radians(vPrm[1]));
+    float vSL = sin(radians(vPrm[1]));
+    float vCs = cos(radians(vPrm[2]));
+    float vSs = sin(radians(vPrm[2]));
+    float vZ  = vPrm[3];
+
+    float vGr = (float)vi * 0.618034f;
+    float vjx = (vGr - floor(vGr) - 0.5f) * vJ;
+    float vjy = (vf - 0.5f) * vJ;
+
+    // map this pixel and its two neighbours (for the filter footprint)
+    float vA[3];
+    float vB[3];
+    for (int vq = 0; vq < 3; vq++) {
+        float vu = ((float)x + vjx + (vq == 1 ? 1.0f : 0.0f) - vCx) / vH;
+        float vv = (vYd + vjy + (vq == 2 ? 1.0f : 0.0f) - vCy) / vH;
+        float vuu = vu * vCr - vv * vSr;     // undo Roll
+        float vvv = vu * vSr + vv * vCr;
+        float vww = 1.0f;                    // lens (Tele Lens Width 1)
+        float vDn = vvv * vSL - vww * vCL;
+        if (vDn > 0.0f) {                    // Wrap Above Horizon: mirror the ray
+            vvv = vvv - 2.0f * vDn * vSL;
+            vww = vww + 2.0f * vDn * vCL;
+            vDn = -vDn;
+        }
+        vDn = fmin(vDn, -1e-6f);
+        float vRay = (-vZ * vCL) / vDn;
+        float vPX = vRay * vuu;
+        float vPY = (vRay * vvv) * vCL + (vRay * vww - vZ) * vSL;
+        vA[vq] = vPX * vCs - vPY * vSs - vPrm[4];   // undo Swing and Shift Orig
+        vB[vq] = vPX * vSs + vPY * vCs - vPrm[5];
+    }
+    // filter footprint: streak along the stretched axis, fade on the narrow one
+    float vL1 = hypot(vA[1] - vA[0], vB[1] - vB[0]);
+    float vL2 = hypot(vA[2] - vA[0], vB[2] - vB[0]);
+    float vMa = (vL1 >= vL2) ? (vA[1] - vA[0]) : (vA[2] - vA[0]);
+    float vMb = (vL1 >= vL2) ? (vB[1] - vB[0]) : (vB[2] - vB[0]);
+    float vFpMin = fmin(vL1, vL2);
+    float vCap = fmin(1.0f, 2.0f / fmax(hypot(vMa, vMb), 1e-9f));
+    vMa *= vCap;
+    vMb *= vCap;
+    int vTaps = (fmax(vL1, vL2) * vH > 1.5f) ? vNT : 1;
+
+    // tile (Wrap = Tile, Tile)
+    float4 vCol = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int vk = 0; vk < vTaps; vk++) {
+        float vo = (vTaps > 1) ? (((float)vk + 0.5f) / (float)vTaps - 0.5f) : 0.0f;
+        float vSx = (vA[0] + vMa * vo) * vH + vCx;
+        float vSy = (vB[0] + vMb * vo) * vH + vCy;
+        vSx = vSx - vW * floor(vSx / vW);
+        vSy = vSy - vH * floor(vSy / vH);
+        vSx = clamp(vSx, 0.0f, vW - 1.0f);
+        vSy = clamp(vSy, 0.0f, vH - 1.0f);
+        kReadIndex = (float2)(vSx, (vH - 1.0f) - vSy);
+        kRead();
+        vCol += kOutput;
+    }
+    vCol = vCol / (float)vTaps;
+
+    // Filter: tiles far down the tunnel blend to the frame's average colour
+    float vM = clamp((vFpMin - vFadeLo) / (vFadeHi - vFadeLo), 0.0f, 1.0f);
+    vM = vM * vM * (3.0f - 2.0f * vM);
+    if (vM > 0.0f) {
+        if (vHaveMean == 0) {
+            for (int vmy = 0; vmy < 12; vmy++) {
+                for (int vmx = 0; vmx < 16; vmx++) {
+                    kReadIndex = (float2)(((float)vmx + 0.5f) / 16.0f * (vW - 1.0f), ((float)vmy + 0.5f) / 12.0f * (vH - 1.0f));
+                    kRead();
+                    vMean += kOutput;
+                }
+            }
+            vMean = vMean / 192.0f;
+            vHaveMean = 1;
+        }
+        vCol = vCol * (1.0f - vM) + vMean * vM;
+    }
+    vAcc += vCol;
+}
+
+kOutput = vAcc / (float)vNS;
