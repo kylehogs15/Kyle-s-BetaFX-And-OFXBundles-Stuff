@@ -1,0 +1,476 @@
+// =====================================================================
+//  S_WarpPerspective
+//  Lays the clip on an infinite plane and views it through a virtual
+//  camera, with tiling, reflection, mirror above the horizon, horizon
+//  fade, anti-aliasing filter and adaptive motion blur.
+//
+//  Paste this whole file into the BetaFX Custom Kernel code box.
+//  For Filter, put a second BetaFX node with S_WarpPerspective_MipPrep.cl
+//  directly BEFORE this one (without it Filter falls back to supersampling).
+//
+//  kFloat  Parameter            Same values as the plugin
+//  ------  -------------------  ----------------------------------------
+//  0       Latitude             degrees   (default 0)
+//  1       Swing                degrees   (default 0)
+//  2       Roll                 degrees   (default 0)
+//  3       Z Dist               default 1   (0 is treated as 1)
+//  4       Tele Lens Width      default 1   (0 is treated as 1)
+//  5       Shift Orig X         1 = one image width   (default 0)
+//  6       Shift Orig Y         1 = one image height  (default 0)
+//  7       Wrap X               0 = No, 1 = Tile, 2 = Reflect (plugin default 1)
+//  8       Wrap Y               0 = No, 1 = Tile, 2 = Reflect (plugin default 1)
+//  9       Wrap Above Horizon   0 = off, 1 = on (ceiling like Sapphire: zooms in, spins over near lat 82, recedes)
+//  10      Filter               0 = off, 1 = on (mip-mapped; needs the prep node,
+//                                         see S_WarpPerspective_MipPrep.cl)
+//  11      Horizon Fade         0 .. 1   (default 0)
+//  12      Motion Blur          0 .. 1   (0 = off, 1 = 360 degree shutter)
+//  13      Blur Memory Slot     0 .. 7   (only needed when 2+ warp nodes use
+//                                         motion blur: give each its own number)
+//  14-15   unused
+//  Crop Left/Right/Top/Bottom are not included.
+//
+//  Motion blur: a kernel only gets this frame's slider values, so the
+//  camera values of each rendered frame are remembered in kBuffer3 and the
+//  camera motion is taken from the neighbouring frames. The shutter is
+//  centred on the frame (when only the previous frame is known, the motion
+//  is extrapolated forward), so the blur does not trail behind. Samples are
+//  only spent where pixels actually move. Do not use kBuffer3 in another
+//  BetaFX node while motion blur is on
+//  (kBuffer0-2 are used by the Filter prep node).
+// =====================================================================
+
+float wpW = (float)p_Width;
+float wpH = (float)p_Height;
+
+int   wpWrapX  = (int)clamp(round(kFloat7), 0.0f, 2.0f);
+int   wpWrapY  = (int)clamp(round(kFloat8), 0.0f, 2.0f);
+int   wpMirror = (kFloat9  > 0.5f) ? 1 : 0;
+int   wpFilter = (kFloat10 > 0.5f) ? 1 : 0;
+float wpFade   = kFloat11;
+float wpAmt    = clamp(kFloat12, 0.0f, 1.0f);
+
+// current camera values: lat, swing, roll (degrees), zDist, lens, shiftX, shiftY
+float wpCur[7];
+wpCur[0] = kFloat0;
+wpCur[1] = kFloat1;
+wpCur[2] = kFloat2;
+wpCur[3] = (kFloat3 == 0.0f) ? 1.0f : kFloat3;
+wpCur[4] = (kFloat4 == 0.0f) ? 1.0f : kFloat4;
+wpCur[5] = kFloat5;
+wpCur[6] = kFloat6;
+
+// ---------------- motion memory (kBuffer3) ----------------
+float wpMagic = 7777.25f;
+int   wpBase  = (int)clamp(round(kFloat13), 0.0f, 7.0f) * 800;
+int   wpUseMem = (wpAmt > 0.0f && p_Width * p_Height * 4 >= wpBase + 800) ? 1 : 0;
+int   wpKey   = (int)round(kTime * 120.0f);
+int   wpE     = wpBase + 4 + (((wpKey % 64) + 64) % 64) * 12;
+
+float wpVelP[7];
+float wpVelN[7];
+int   wpHaveP = 0, wpHaveN = 0;
+float wpDtP = 0.0f, wpDtN = 0.0f;
+for (int wpI = 0; wpI < 7; wpI++) { wpVelP[wpI] = 0.0f; wpVelN[wpI] = 0.0f; }
+
+int wpSame = 0, wpDiff = 0;
+if (wpUseMem == 1) {
+    wpSame = (kBuffer3[wpE] == wpMagic && kBuffer3[wpE + 1] == kTime) ? 1 : 0;
+    if (wpSame == 1)
+        for (int wpI = 0; wpI < 7; wpI++) if (kBuffer3[wpE + 2 + wpI] != wpCur[wpI]) wpDiff = 1;
+    // a frame edited after its neighbours were rendered must not use them
+    float wpEs = (wpSame == 1) ? ((wpDiff == 1) ? 3.0e38f : kBuffer3[wpE + 10]) : 0.0f;
+
+    for (int wpDir = -1; wpDir <= 1; wpDir += 2) {
+        for (int wpK = 1; wpK <= 6; wpK++) {   // adjacent frames only (20 fps and up)
+            int wpNK = wpKey + wpDir * wpK;
+            int wpNE = wpBase + 4 + (((wpNK % 64) + 64) % 64) * 12;
+            if (kBuffer3[wpNE] != wpMagic) continue;
+            float wpNT = kBuffer3[wpNE + 1];
+            if (!isfinite(wpNT) || (int)round(wpNT * 120.0f) != wpNK) continue;
+            if (!(kBuffer3[wpNE + 9] > wpEs)) continue;
+            float wpDt = fabs(wpNT - kTime);
+            if (wpDt <= 0.0f) continue;
+            for (int wpI = 0; wpI < 7; wpI++) {
+                float wpD = (kBuffer3[wpNE + 2 + wpI] - wpCur[wpI]) / wpDt;
+                if (!isfinite(wpD)) wpD = 0.0f;
+                if (wpDir < 0) wpVelP[wpI] = -wpD; else wpVelN[wpI] = wpD;
+            }
+            if (wpDir < 0) { wpHaveP = 1; wpDtP = wpDt; } else { wpHaveN = 1; wpDtN = wpDt; }
+            break;
+        }
+    }
+    // only one side known: use the same speed on the other side (keeps the shutter centred)
+    if (wpHaveP == 1 && wpHaveN == 0) for (int wpI = 0; wpI < 7; wpI++) wpVelN[wpI] = wpVelP[wpI];
+    if (wpHaveN == 1 && wpHaveP == 0) for (int wpI = 0; wpI < 7; wpI++) wpVelP[wpI] = wpVelN[wpI];
+}
+float wpFd = 0.0f;   // frame duration in seconds
+if (wpHaveP == 1) wpFd = wpDtP;
+if (wpHaveN == 1) wpFd = (wpHaveP == 1) ? fmin(wpDtP, wpDtN) : wpDtN;
+int wpMoving = 0;
+if (wpAmt > 0.0f && wpFd > 0.0f)
+    for (int wpI = 0; wpI < 7; wpI++) if (wpVelP[wpI] != 0.0f || wpVelN[wpI] != 0.0f) wpMoving = 1;
+float wpHalf = (wpMoving == 1) ? 0.5f * wpAmt * wpFd : 0.0f;
+
+// ---------------- filter: find the mip pyramid built by the prep node ----------------
+int   wpLvW[16];
+int   wpLvH[16];
+int   wpLvO[16];
+int   wpL = 0;
+int   wpPyr = 0;
+int   wpPOff = 0;
+int   wpPSel = 0;   // which kBuffer (0..2)
+if (wpFilter == 1) {
+    int wpWk = p_Width, wpHk = p_Height, wpOffK = 0;
+    wpLvW[0] = p_Width; wpLvH[0] = p_Height; wpLvO[0] = 0;
+    while ((wpWk > 1 || wpHk > 1) && wpL < 15) {
+        wpWk = (wpWk + 1) / 2; wpHk = (wpHk + 1) / 2; wpL++;
+        wpLvW[wpL] = wpWk; wpLvH[wpL] = wpHk; wpLvO[wpL] = wpOffK;
+        wpOffK += wpWk * wpHk * 4;
+    }
+    if (16 + 2 * wpOffK <= p_Width * p_Height * 4) {
+        for (int wpSl = 0; wpSl < 6; wpSl++) {
+            __global float* wpBf = (wpSl < 2) ? kBuffer0 : ((wpSl < 4) ? kBuffer1 : kBuffer2);
+            int wpHf = (wpSl % 2) * 4;
+            if (wpBf[wpHf + 3] == 5151.5f && wpBf[wpHf] == kTime &&
+                wpBf[wpHf + 1] == wpW && wpBf[wpHf + 2] == wpH) {
+                wpPyr = 1; wpPSel = wpSl / 2; wpPOff = 16 + (wpSl % 2) * wpOffK;
+                break;
+            }
+        }
+    }
+}
+__global float* wpPB = (wpPSel == 0) ? kBuffer0 : ((wpPSel == 1) ? kBuffer1 : kBuffer2);
+
+// ---------------- render ----------------
+float wpPX = (float)x + 0.5f;
+float wpPY = (float)y + 0.5f;
+
+float wpASX[5];
+float wpASY[5];
+int   wpAOK[5];
+int   wpN = 1;      // spatial grid per axis (Filter without prep node)
+int   wpT = 1;      // time samples (Motion Blur)
+int   wpNA = 1;     // anisotropic taps (Filter with prep node)
+float wpLod = 0.0f; // mip level
+float wpMjX = 0.0f, wpMjY = 0.0f;   // footprint major axis (source pixels)
+float wpAccR = 0.0f, wpAccG = 0.0f, wpAccB = 0.0f, wpAccA = 0.0f;
+int   wpACe[5];         // measured: ceiling (1) or floor (0)
+int   wpPath = 0;       // 1 = motion blur samples slide along the measured path (fast)
+float wpFadeC = 1.0f;   // horizon fade at the pixel centre
+
+// iterations 0..2 measure the pixel (footprint, shutter open, shutter close),
+// iterations 3.. are the actual time samples
+for (int wpIt = 0; wpIt < 3 + wpT; wpIt++) {
+    float wpS = 0.0f;
+    if (wpIt == 1) wpS = -wpHalf;
+    else if (wpIt == 2) wpS = wpHalf;
+    else if (wpIt >= 3 && wpT > 1) wpS = 2.0f * wpHalf * (((float)(wpIt - 3) + 0.5f) / (float)wpT - 0.5f);
+
+    // camera values at this time offset
+    float wpP[7];
+    for (int wpI = 0; wpI < 7; wpI++)
+        wpP[wpI] = wpCur[wpI] + ((wpS < 0.0f) ? wpVelP[wpI] : wpVelN[wpI]) * wpS;
+
+    float wpLat   = radians(wpP[0]);   // same tilt direction as Sapphire
+    float wpSwing = radians(wpP[1]);
+    float wpRoll  = radians(wpP[2]);
+    float wpZ     = fmax(wpP[3], 0.000001f);
+    float wpLens  = fmax(wpP[4], 0.0001f);
+
+    // (fast path: blur samples don't need the camera, skip the trig)
+    int   wpCam = (wpIt < 3 || wpPath == 0) ? 1 : 0;
+    float wpCT = 1.0f, wpST = 0.0f, wpCR = 1.0f, wpSR = 0.0f, wpCG = 1.0f, wpSG = 0.0f;
+    if (wpCam == 1) {
+        wpCT = cos(wpLat);   wpST = sin(wpLat);
+        wpCR = cos(wpRoll);  wpSR = sin(wpRoll);
+        wpCG = cos(wpSwing); wpSG = sin(wpSwing);
+    }
+
+    // camera ray as linear functions of the pixel position
+    float wpAx = wpLens / wpH;
+    float wpBx = -wpLens * wpW / (2.0f * wpH);
+    float wpBy = -wpLens * 0.5f;
+    float wpR0 = wpCR * wpAx,  wpR1 = -wpSR * wpAx,  wpR2 = wpCR * wpBx - wpSR * wpBy;
+    float wpQ0 = wpSR * wpAx,  wpQ1 =  wpCR * wpAx,  wpQ2 = wpSR * wpBx + wpCR * wpBy;
+
+    int   wpValid = (fabs(wpZ * wpCT) > 0.000000001f) ? 1 : 0;
+    float wpSgn = (wpZ * wpCT >= 0.0f) ? 1.0f : -1.0f;
+    float wpKk = wpSgn * wpZ * wpCT;
+
+    float wpU0 = wpKk * wpR0,          wpU1 = wpKk * wpR1,          wpU2 = wpKk * wpR2;
+    float wpV0 = wpKk * wpCT * wpQ0,   wpV1 = wpKk * wpCT * wpQ1,   wpV2 = wpKk * (wpCT * wpQ2 + wpST);
+    float wpD0 = -wpSgn * wpST * wpQ0, wpD1 = -wpSgn * wpST * wpQ1, wpD2 = wpSgn * (wpCT - wpST * wpQ2);
+
+    float wpVo = -wpZ * wpST;
+    float wpX0 = wpH * wpCG,  wpX1 = wpH * wpSG,  wpX2 = wpH * wpSG * wpVo + 0.5f * wpW - wpP[5] * wpW;
+    float wpY0 = -wpH * wpSG, wpY1 = wpH * wpCG,  wpY2 = wpH * wpCG * wpVo + 0.5f * wpH - wpP[6] * wpH;
+
+    // Wrap Above Horizon ceiling (measured from Sapphire): a second plane tilted
+    // 1.4 deg further than the floor, at height zD*(cos(lat) - 0.1376). The height
+    // passes through zero at lat ~82 deg, where the ceiling zooms in and then
+    // flips over (the "teleport spin"); after that it is upright and recedes.
+    // (mirrored for negative latitude, so the ceiling is always on the far side)
+    float wpLs   = clamp(wpP[0] / 5.0f, -1.0f, 1.0f);
+    float wpLatC = wpLat + 0.0244346f * wpLs;
+    float wpCC = 1.0f, wpSC = 0.0f;
+    if (wpCam == 1) { wpCC = cos(wpLatC); wpSC = sin(wpLatC); }
+    float wpKc = wpZ * (wpCT - 0.1376f);
+    float wpUC0 = wpKc * wpR0,        wpUC1 = wpKc * wpR1,        wpUC2 = wpKc * wpR2;
+    float wpVC0 = wpKc * wpCC * wpQ0, wpVC1 = wpKc * wpCC * wpQ1, wpVC2 = wpKc * (wpCC * wpQ2 + wpSC);
+    float wpDC0 = -wpSC * wpQ0,       wpDC1 = -wpSC * wpQ1,       wpDC2 = wpCC - wpSC * wpQ2;
+    // texture slides with Z Dist and Latitude exactly like the floor does
+    float wpVoC = -wpZ * wpST - 0.14f * wpLs;
+    float wpXC2 = wpH * wpSG * wpVoC + 0.5f * wpW - wpP[5] * wpW;
+    float wpYC2 = wpH * wpCG * wpVoC + 0.5f * wpH - wpP[6] * wpH;
+
+    int wpInner = (wpIt == 0) ? 3 : ((wpIt < 3) ? 1 : wpN * wpN);
+    for (int wpJ = 0; wpJ < wpInner; wpJ++) {
+        float wpQX = wpPX;
+        float wpQY = wpPY;
+        if (wpIt == 0) {
+            if (wpJ == 1) wpQX += 1.0f;
+            if (wpJ == 2) wpQY += 1.0f;
+        } else if (wpIt >= 3 && wpN > 1) {
+            wpQX = (float)x + ((float)(wpJ % wpN) + 0.5f) / (float)wpN;
+            wpQY = (float)y + ((float)(wpJ / wpN) + 0.5f) / (float)wpN;
+        }
+
+        // floor where the plane is in front of the camera; with Wrap Above Horizon
+        // the ceiling covers everything past its own horizon (it wins over the floor
+        // in the thin band between the two horizons, like Sapphire). Only while
+        // cos(latitude) > 0; past +/-90 the far side stays black, like Sapphire.
+        float wpWd  = wpD0 * wpQX + wpD1 * wpQY + wpD2;
+        float wpWdC = wpDC0 * wpQX + wpDC1 * wpQY + wpDC2;
+        int wpCeil = (wpMirror == 1 && wpSgn > 0.0f && wpWdC < -0.000000000001f) ? 1 : 0;
+        int wpOk = wpValid;
+        if (wpCeil == 0 && wpWd <= 0.000000000001f) wpOk = 0;
+        float wpSX = 0.0f, wpSY = 0.0f;
+        if (wpCam == 0) {
+            // motion blur sample on the curve through shutter open, centre, shutter close
+            float wpSs = (wpHalf > 0.0f) ? wpS / wpHalf : 0.0f;
+            wpSX = wpASX[0] + 0.5f * wpSs * (wpASX[4] - wpASX[3]) + wpSs * wpSs * (0.5f * (wpASX[3] + wpASX[4]) - wpASX[0]);
+            wpSY = wpASY[0] + 0.5f * wpSs * (wpASY[4] - wpASY[3]) + wpSs * wpSs * (0.5f * (wpASY[3] + wpASY[4]) - wpASY[0]);
+            wpOk = 1; wpCeil = wpACe[0];
+        } else if (wpOk == 1) {
+            if (wpCeil == 1) {
+                float wpu = (wpUC0 * wpQX + wpUC1 * wpQY + wpUC2) / wpWdC;
+                float wpv = (wpVC0 * wpQX + wpVC1 * wpQY + wpVC2) / wpWdC;
+                wpSX = wpX0 * wpu + wpX1 * wpv + wpXC2;
+                wpSY = wpY0 * wpu + wpY1 * wpv + wpYC2;
+            } else {
+                float wpu = (wpU0 * wpQX + wpU1 * wpQY + wpU2) / wpWd;
+                float wpv = (wpV0 * wpQX + wpV1 * wpQY + wpV2) / wpWd;
+                wpSX = wpX0 * wpu + wpX1 * wpv + wpX2;
+                wpSY = wpY0 * wpu + wpY1 * wpv + wpY2;
+            }
+            if (!isfinite(wpSX) || !isfinite(wpSY)) wpOk = 0;
+        }
+
+        if (wpIt < 3) {   // measuring pass
+            int wpA = (wpIt == 0) ? wpJ : wpIt + 2;
+            wpASX[wpA] = wpSX; wpASY[wpA] = wpSY; wpAOK[wpA] = wpOk; wpACe[wpA] = wpCeil;
+            if (wpA == 0 && wpOk == 1 && wpFade > 0.0f) {
+                float wpRx = wpR0 * wpQX + wpR1 * wpQY + wpR2;
+                float wpRy = wpQ0 * wpQX + wpQ1 * wpQY + wpQ2;
+                float wpFc = (wpCeil == 1) ? wpCC : wpCT;
+                float wpFs = (wpCeil == 1) ? wpSC : wpST;
+                float wpHb = wpFc * wpRy + wpFs;
+                float wpHc = wpFc - wpFs * wpRy;
+                float wpHt = 2.0f * fabs(wpHc) / sqrt(wpRx * wpRx + wpHb * wpHb + wpHc * wpHc) / wpFade;
+                if (wpCeil == 0 && wpMirror == 1 && wpSgn > 0.0f) {
+                    float wpHb2 = wpCC * wpRy + wpSC;
+                    float wpHc2 = wpCC - wpSC * wpRy;
+                    wpHt = fmin(wpHt, 2.0f * fabs(wpHc2) / sqrt(wpRx * wpRx + wpHb2 * wpHb2 + wpHc2 * wpHc2) / wpFade);
+                }
+                if (wpHt <= 1.0f) wpFadeC = wpHt * wpHt * (3.0f - 2.0f * wpHt);
+            }
+            continue;
+        }
+        if (wpOk == 0) continue;
+
+        float wpR = 0.0f, wpG = 0.0f, wpB = 0.0f, wpA = 0.0f;
+        // anisotropic taps along the footprint's long axis
+        for (int wpTp = 0; wpTp < wpNA; wpTp++) {
+            float wpTo = (wpNA > 1) ? (((float)wpTp + 0.5f) / (float)wpNA - 0.5f) : 0.0f;
+            float wpTX0 = wpSX + wpMjX * wpTo;
+            float wpTY0 = wpSY + wpMjY * wpTo;
+
+            // wrap the coordinate (No / Tile / Reflect)
+            if (wpWrapX == 1)      wpTX0 -= wpW * floor(wpTX0 / wpW);
+            else if (wpWrapX == 2) wpTX0 -= 2.0f * wpW * floor(wpTX0 / (2.0f * wpW));
+            else if (wpTX0 < -0.5f || wpTX0 > wpW + 0.5f) continue;
+            if (wpWrapY == 1)      wpTY0 -= wpH * floor(wpTY0 / wpH);
+            else if (wpWrapY == 2) wpTY0 -= 2.0f * wpH * floor(wpTY0 / (2.0f * wpH));
+            else if (wpTY0 < -0.5f || wpTY0 > wpH + 0.5f) continue;
+
+            // trilinear: two neighbouring mip levels
+            int   wpK0 = (int)floor(wpLod);
+            float wpLf = wpLod - (float)wpK0;
+            if (wpLf < 0.02f) wpLf = 0.0f; else if (wpLf > 0.98f) wpLf = 1.0f;   // one level is enough
+            for (int wpLv = 0; wpLv < 2; wpLv++) {
+                int   wpK  = (wpLv == 0) ? wpK0 : min(wpK0 + 1, wpL);
+                float wpLw = (wpLv == 0) ? 1.0f - wpLf : wpLf;
+                if (wpLw <= 0.0f) continue;
+                int   wpKW = (wpK == 0) ? p_Width  : wpLvW[wpK];
+                int   wpKH = (wpK == 0) ? p_Height : wpLvH[wpK];
+                float wpSc = 1.0f / (float)(1 << wpK);
+                float wpLX = wpTX0 * wpSc, wpLY = wpTY0 * wpSc;
+
+                float wpFX = floor(wpLX - 0.5f);
+                float wpFY = floor(wpLY - 0.5f);
+                float wpTX = (wpLX - 0.5f) - wpFX;
+                float wpTY = (wpLY - 0.5f) - wpFY;
+                int wpI0 = (int)wpFX;
+                int wpJ0 = (int)wpFY;
+
+                for (int wpTap = 0; wpTap < 4; wpTap++) {
+                    int wpI = wpI0 + (wpTap & 1);
+                    int wpJj = wpJ0 + ((wpTap >> 1) & 1);
+                    float wpWt = wpLw * (((wpTap & 1) == 1) ? wpTX : 1.0f - wpTX) * (((wpTap & 2) == 2) ? wpTY : 1.0f - wpTY);
+
+                    if (wpWrapX == 1) {
+                        if (wpI < 0) wpI += wpKW; else if (wpI >= wpKW) wpI -= wpKW;
+                    } else if (wpWrapX == 2) {
+                        if (wpI < 0) wpI += 2 * wpKW; else if (wpI >= 2 * wpKW) wpI -= 2 * wpKW;
+                        if (wpI >= wpKW) wpI = 2 * wpKW - 1 - wpI;
+                    }
+                    if (wpWrapY == 1) {
+                        if (wpJj < 0) wpJj += wpKH; else if (wpJj >= wpKH) wpJj -= wpKH;
+                    } else if (wpWrapY == 2) {
+                        if (wpJj < 0) wpJj += 2 * wpKH; else if (wpJj >= 2 * wpKH) wpJj -= 2 * wpKH;
+                        if (wpJj >= wpKH) wpJj = 2 * wpKH - 1 - wpJj;
+                    }
+                    if (wpI < 0 || wpI >= wpKW || wpJj < 0 || wpJj >= wpKH || wpWt == 0.0f) continue;
+
+                    if (wpK == 0) {
+                        kReadIndex.x = (float)wpI;
+                        kReadIndex.y = (float)wpJj;
+                        kRead();
+                        wpR += kOutput.x * wpWt;
+                        wpG += kOutput.y * wpWt;
+                        wpB += kOutput.z * wpWt;
+                        wpA += kOutput.w * wpWt;
+                    } else {
+                        int wpPi = wpPOff + wpLvO[wpK] + (wpJj * wpKW + wpI) * 4;
+                        wpR += wpPB[wpPi + 0] * wpWt;
+                        wpG += wpPB[wpPi + 1] * wpWt;
+                        wpB += wpPB[wpPi + 2] * wpWt;
+                        wpA += wpPB[wpPi + 3] * wpWt;
+                    }
+                }
+            }
+        }
+        if (wpNA > 1) {
+            float wpIn = 1.0f / (float)wpNA;
+            wpR *= wpIn; wpG *= wpIn; wpB *= wpIn; wpA *= wpIn;
+        }
+
+        // horizon fade
+        if (wpFade > 0.0f && wpCam == 0) {
+            wpR *= wpFadeC; wpG *= wpFadeC; wpB *= wpFadeC; wpA *= wpFadeC;
+        } else if (wpFade > 0.0f) {
+            float wpRx = wpR0 * wpQX + wpR1 * wpQY + wpR2;
+            float wpRy = wpQ0 * wpQX + wpQ1 * wpQY + wpQ2;
+            float wpFc = (wpCeil == 1) ? wpCC : wpCT;
+            float wpFs = (wpCeil == 1) ? wpSC : wpST;
+            float wpHb = wpFc * wpRy + wpFs;
+            float wpHc = wpFc - wpFs * wpRy;
+            float wpHt = 2.0f * fabs(wpHc) / sqrt(wpRx * wpRx + wpHb * wpHb + wpHc * wpHc) / wpFade;
+            if (wpCeil == 0 && wpMirror == 1 && wpSgn > 0.0f) {
+                // floor pixels next to the ceiling's horizon fade too, so the
+                // seam between floor and ceiling is a clean fade on both sides
+                float wpHb2 = wpCC * wpRy + wpSC;
+                float wpHc2 = wpCC - wpSC * wpRy;
+                wpHt = fmin(wpHt, 2.0f * fabs(wpHc2) / sqrt(wpRx * wpRx + wpHb2 * wpHb2 + wpHc2 * wpHc2) / wpFade);
+            }
+            if (wpHt <= 1.0f) {
+                float wpHs = wpHt * wpHt * (3.0f - 2.0f * wpHt);
+                wpR *= wpHs; wpG *= wpHs; wpB *= wpHs; wpA *= wpHs;
+            }
+        }
+
+        wpAccR += wpR; wpAccG += wpG; wpAccB += wpB; wpAccA += wpA;
+    }
+
+    // after measuring: choose filter and motion blur sample counts
+    if (wpIt == 2) {
+        float wpJ1x = wpASX[1] - wpASX[0], wpJ1y = wpASY[1] - wpASY[0];
+        float wpJ2x = wpASX[2] - wpASX[0], wpJ2y = wpASY[2] - wpASY[0];
+        float wpL1 = sqrt(wpJ1x * wpJ1x + wpJ1y * wpJ1y);
+        float wpL2 = sqrt(wpJ2x * wpJ2x + wpJ2y * wpJ2y);
+        float wpFoot = -1.0f;   // source pixels per output pixel
+        float wpStepSrc = 0.0f; // source distance between two blur samples
+        if (wpAOK[0] == 1 && wpAOK[1] == 1 && wpAOK[2] == 1 && isfinite(wpL1) && isfinite(wpL2))
+            wpFoot = fmax(wpL1, wpL2);
+
+        if (wpMoving == 1) {
+            if (wpAOK[0] == 1 && wpAOK[3] == 1 && wpAOK[4] == 1 && wpFoot > 0.000001f) {
+                float wpM1 = sqrt((wpASX[3] - wpASX[0]) * (wpASX[3] - wpASX[0]) + (wpASY[3] - wpASY[0]) * (wpASY[3] - wpASY[0]));
+                float wpM2 = sqrt((wpASX[4] - wpASX[0]) * (wpASX[4] - wpASX[0]) + (wpASY[4] - wpASY[0]) * (wpASY[4] - wpASY[0]));
+                float wpMove = (wpM1 + wpM2) / wpFoot;   // motion length in output pixels
+                // one sample per 2 output pixels of motion; with the filter the mip
+                // blur fills the small gaps, so the blur grows smoothly (no popping)
+                wpT = (isfinite(wpMove)) ? (int)clamp(ceil(wpMove * 0.5f), 1.0f, 16.0f) : 16;
+                if (isfinite(wpMove)) wpStepSrc = (wpM1 + wpM2) / (float)wpT;
+            } else if (wpAOK[0] == 1 || wpAOK[3] == 1 || wpAOK[4] == 1) {
+                wpT = 16;   // plane edge / horizon passes through this pixel
+            }
+        }
+
+        if (wpFilter == 1 && wpPyr == 1) {
+            // mip-mapped anisotropic filter (like Sapphire): few taps, no grain
+            if (wpFoot > 0.0f) {
+                float wpMaj = fmax(wpL1, wpL2), wpMin = fmin(wpL1, wpL2);
+                if (wpL1 >= wpL2) { wpMjX = wpJ1x; wpMjY = wpJ1y; } else { wpMjX = wpJ2x; wpMjY = wpJ2y; }
+                wpNA = (wpMaj > 1.0f) ? (int)clamp(ceil(wpMaj / fmax(wpMin, 0.000001f)), 1.0f, 4.0f) : 1;
+                while (wpNA > 1 && wpNA * wpT > 16) wpNA--;
+                float wpWidth = fmax(fmax(wpMaj / (float)wpNA, wpMin), wpStepSrc);
+                wpLod = (wpWidth > 1.0f) ? log2(wpWidth) : 0.0f;
+            } else {
+                wpLod = (float)wpL;   // at the horizon: fully averaged colour
+            }
+            wpLod = clamp(wpLod, 0.0f, (float)wpL);
+            if (wpNA == 1) { wpMjX = 0.0f; wpMjY = 0.0f; }
+        } else if (wpFilter == 1) {
+            // no prep node found: fall back to supersampling
+            wpN = (wpFoot > 0.0f) ? (int)clamp(ceil(wpFoot), 1.0f, 4.0f) : 4;
+        }
+        while (wpN > 1 && wpN * wpN * wpT > 16) wpN--;
+        // motion blur samples are kept as cheap as BetaFX Dynamic Transform's:
+        // one bilinear lookup each (single mip level, no extra anisotropic taps);
+        // the time samples themselves already smooth the result
+        if (wpT > 1) {
+            wpNA = 1; wpMjX = 0.0f; wpMjY = 0.0f;
+            wpLod = floor(wpLod + 0.5f);
+        }
+        // blur samples can follow the measured path when it stays on one surface
+        if (wpT > 1 && wpN == 1 && wpAOK[0] == 1 && wpAOK[3] == 1 && wpAOK[4] == 1 &&
+            wpACe[0] == wpACe[3] && wpACe[0] == wpACe[4]) wpPath = 1;
+    }
+}
+
+float wpInv = 1.0f / (float)(wpN * wpN * wpT);
+kOutput.x = wpAccR * wpInv;
+kOutput.y = wpAccG * wpInv;
+kOutput.z = wpAccB * wpInv;
+kOutput.w = wpAccA * wpInv;
+
+// remember this frame's camera for the next frames (one thread writes)
+if (wpUseMem == 1 && x == 0 && y == 0) {
+    float wpC  = (kBuffer3[wpBase + 1] == wpMagic && isfinite(kBuffer3[wpBase])) ? kBuffer3[wpBase] : 0.0f;
+    float wpNS = wpC + 1.0f;
+    if (wpSame == 1) {
+        if (wpDiff == 1) { kBuffer3[wpE + 10] = wpNS; mem_fence(CLK_GLOBAL_MEM_FENCE); }
+        for (int wpI = 0; wpI < 7; wpI++) kBuffer3[wpE + 2 + wpI] = wpCur[wpI];
+        kBuffer3[wpE + 9] = wpNS;
+    } else {
+        kBuffer3[wpE + 10] = 0.0f;
+        for (int wpI = 0; wpI < 7; wpI++) kBuffer3[wpE + 2 + wpI] = wpCur[wpI];
+        kBuffer3[wpE + 9] = wpNS;
+        mem_fence(CLK_GLOBAL_MEM_FENCE);
+        kBuffer3[wpE] = wpMagic;
+        kBuffer3[wpE + 1] = kTime;
+    }
+    kBuffer3[wpBase] = wpNS;
+    kBuffer3[wpBase + 1] = wpMagic;
+}
