@@ -42,21 +42,11 @@ for (int e = 0; e < 2; e++) {
 // true shape and nothing stretches. At progress 0 the output == the source.
 float ak = (W / H) / 1.7777778f;
 float ao = 0.5f * (1.0f - ak);
-// the pan covers a whole number of 16:9 tiles, which is not a whole number of
-// tiles at other aspects, so the last frame would stop part-way across a tile.
-// Stretch the pan very slightly so it always lands on a whole tile.
-int lk = (KEYS - 1) * 8;
-float pEnd = (0.5f * CAM[lk] + 0.5f * CAM[lk + 1] + CAM[lk + 2]) / (0.5f * CAM[lk + 6] + 0.5f * CAM[lk + 7] + 1.0f) - 0.5f;
-float pDiff = pEnd - pEnd / ak;
-float pErr = pDiff - floor(pDiff + 0.5f);
-float pScale = (fabs(pEnd) > 0.5f) ? pErr / pEnd : 0.0f;
 for (int e = 0; e < 2; e++) {
     int b = e * 8;
     float g0 = hc[b], g1 = hc[b + 1], g2 = hc[b + 2], g3 = hc[b + 3];
     float g4 = hc[b + 4], g5 = hc[b + 5], g6 = hc[b + 6], g7 = hc[b + 7];
     float gw = 1.0f / (1.0f + g6 * ao);
-    // centre of the screen on the plane (reference camera), for the pan stretch
-    float pc = ((0.5f * g0 + 0.5f * g1 + g2) / (0.5f * g6 + 0.5f * g7 + 1.0f) - 0.5f) * pScale;
     hc[b]     = (g0 - ao * g6) * gw;
     hc[b + 1] = (g1 - ao * g7) / ak * gw;
     hc[b + 2] = (g0 * ao + g2 - ao * (g6 * ao + 1.0f)) / ak * gw;
@@ -65,9 +55,6 @@ for (int e = 0; e < 2; e++) {
     hc[b + 5] = (g3 * ao + g5) * gw;
     hc[b + 6] = g6 * ak * gw;
     hc[b + 7] = g7 * gw;
-    hc[b]     += pc * hc[b + 6];
-    hc[b + 1] += pc * hc[b + 7];
-    hc[b + 2] += pc;
 }
 
 // pixel centre (OFX images are bottom-up: row 0 is the bottom)
@@ -98,4 +85,42 @@ if (span > 0.0f) {
         nS = 16;
     }
 }
-... (40 lines left)
+
+float4 acc = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
+int sky = 0;
+float invN = 1.0f / (float)nS;
+for (int i = 0; i < nS; i++) {
+    float t = ((float)i + 0.5f) * invN;
+    float jx = (fmod((float)i * 0.7548777f + 0.37f, 1.0f) - 0.5f) / W;
+    float jy = (fmod((float)i * 0.5698403f + 0.61f, 1.0f) - 0.5f) / H;
+    float sx = cx + jx;
+    float sy = cy - jy;
+    float h0 = mix(hc[0], hc[8], t);
+    float h1 = mix(hc[1], hc[9], t);
+    float h2 = mix(hc[2], hc[10], t);
+    float h3 = mix(hc[3], hc[11], t);
+    float h4 = mix(hc[4], hc[12], t);
+    float h5 = mix(hc[5], hc[13], t);
+    float h6 = mix(hc[6], hc[14], t);
+    float h7 = mix(hc[7], hc[15], t);
+    float qw = h6 * sx + h7 * sy + 1.0f;
+    if (qw > 0.0001f) {
+        float iq = 1.0f / qw;
+        float tu = (h0 * sx + h1 * sy + h2) * iq;
+        float tv = (h3 * sx + h4 * sy + h5) * iq;
+        tu = tu - floor(tu);
+        tv = tv - floor(tv);
+        kReadIndex = (float2)(fmin(tu * W, W - 1.0f), fmin((1.0f - tv) * H, H - 1.0f));
+        kRead();
+        acc += kOutput;
+    } else {
+        sky++;
+    }
+}
+if (sky > 0) {
+    // opaque black sky: borrow the source's alpha level (works for 8-bit and float)
+    kReadIndex = (float2)(0.0f, 0.0f);
+    kRead();
+    acc.w += kOutput.w * (float)sky;
+}
+kOutput = acc * invN;
