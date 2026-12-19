@@ -296,6 +296,9 @@ for (int wpIt = 0; wpIt < wpTotal; wpIt++) {
                 wpDb = -1.052f - 0.95904f * (wpZa - 0.958f);
             }
             float wpQc = 1.11334f * wpQf - 0.042518f + wpDq;
+            // never above the floor's horizon (that left an empty black band);
+            // Sapphire keeps it a hair below, measured 0.0014 at low latitudes
+            wpQc = fmin(wpQc, wpQf - 0.0014f);
             wpKc  = (-0.26492f * wpQf + 2.12857f) * wpQf - 1.41696f + wpDa;
             wpVoC = (1.30695f * wpQf - 1.38378f) * wpQf + 0.94917f + wpDb * wpSa;
             float wpIn = rsqrt(1.0f + wpQc * wpQc);
