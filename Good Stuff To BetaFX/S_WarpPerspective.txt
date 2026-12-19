@@ -13,8 +13,7 @@
 //  0       Latitude             degrees   (default 0)
 //  1       Swing                degrees   (default 0)
 //  2       Roll                 degrees   (default 0)
-//  3       Z Dist               default 1   (the floor treats 0 as 1; the
-//                                            ceiling uses the real value, like Sapphire)
+//  3       Z Dist               default 1   (0 is treated as 1)
 //  4       Tele Lens Width      default 1   (0 is treated as 1)
 //  5       Shift Orig X         1 = one image width   (default 0)
 //  6       Shift Orig Y         1 = one image height  (default 0)
@@ -31,9 +30,10 @@
 //  Crop Left/Right/Top/Bottom are not included.
 //
 //  Wrap Above Horizon: the ceiling is a second plane whose tilt, height and
-//  texture offset were measured from Sapphire renders (latitude 65..89 at
-//  Z Dist 0, Z Dist 1..10.8 at latitude 89). It sits slightly past the
-//  floor's horizon and covers the floor in the thin band between the two.
+//  texture offset were measured from Sapphire latitude sweeps at Z Dist 0, 1
+//  and 10. It sits slightly past the floor's horizon and covers the floor in
+//  the thin band between the two. At large Z Dist it zooms in and flips over
+//  as latitude rises, like Sapphire.
 //
 //  Motion blur: a kernel only gets this frame's slider values, so the
 //  camera values of each rendered frame are remembered in kBuffer3 and the
@@ -279,28 +279,40 @@ for (int wpIt = 0; wpIt < wpTotal; wpIt++) {
         float wpY0 = -wpH * wpSG, wpY1 = wpH * wpCG,  wpY2 = wpH * wpCG * wpVo + 0.5f * wpH - wpP[6] * wpH;
 
         // ---- Wrap Above Horizon ceiling (fitted to Sapphire renders) ----
-        // In ray-slope units the ceiling's horizon is qc = 1.11334*cot(lat) - 0.0425 + dq(zD),
-        // its height a and texture offset b follow cot(lat) and |zD| (raw value: 0 is not 1 here).
+        // Fitted to Sapphire latitude sweeps at Z Dist 0, 1 and 10 (0 behaves as 1).
+        // The ceiling is a second surface about 1.38 image heights above the floor:
+        // its height seen from the camera is a = zD*cos(lat) - D. When the camera is
+        // higher than that (large Z Dist, low latitude) a is positive and the ceiling
+        // is seen from the far side; as latitude grows it zooms in, flips over and
+        // recedes (around lat 82 at Z Dist 10). D, the extra tilt and the texture
+        // offset go from their Z Dist 1 curves (functions of cot(lat)) to the
+        // constant Z Dist 10 values (D 1.3768, tilt +1.40 deg, offset -0.142).
         float wpCC = 1.0f, wpSC = 0.0f, wpKc = 0.0f, wpVoC = 0.0f;
         if (wpMirror == 1) {
             float wpZa = fabs(wpZr);
+            if (wpZa == 0.0f) wpZa = 1.0f;
+            float wpWz = clamp((wpZa - 1.0f) / 9.0f, 0.0f, 1.0f);
             float wpSa = fabs(wpST);   // sin(|lat|)
+            float wpLa = atan2(wpSa, wpCT);   // |lat| in radians
             float wpQf = fmin(wpCT / fmax(wpSa, 0.000001f), 6.0f);
-            float wpDq, wpDa, wpDb;
-            if (wpZa < 0.958f) {
-                float wpF = wpZa / 0.958f;
-                wpDq = 0.0377f * wpF; wpDa = 0.0046f * wpF; wpDb = -1.052f * wpF;
-            } else {
-                wpDq = 0.03792f - 0.000256f * wpZa;
-                wpDa = ((0.00003147f * wpZa + 0.007593f) * wpZa - 0.097865f) * wpZa + 0.0923f;
-                wpDb = -1.052f - 0.95904f * (wpZa - 0.958f);
-            }
-            float wpQc = 1.11334f * wpQf - 0.042518f + wpDq;
+            // Z Dist 1 curves
+            float wpQc1 = 1.11334f * wpQf - 0.042518f;
+            float wpA1  = (-0.26492f * wpQf + 2.12857f) * wpQf - 1.41696f;
+            float wpB1  = (1.30695f * wpQf - 1.38378f) * wpQf + 0.94917f;
+            float wpDl1 = atan2(1.0f, wpQc1) - wpLa;              // extra tilt
+            float wpDs1 = wpCT - wpA1;                            // floor-to-ceiling distance
+            float wpOf1 = wpB1 + wpSa - 2.0f;                     // texture offset
+            // blend towards the Z Dist 10 values
+            float wpDl = mix(wpDl1, 0.024435f, wpWz);
+            float wpDs = mix(wpDs1, 1.3768f, wpWz);
+            float wpOf = mix(wpOf1, -0.142f, wpWz);
+            float wpCa, wpSn = sincos(wpLa + wpDl, &wpCa);
+            float wpQc = wpCa / wpSn;
             // never above the floor's horizon (that left an empty black band);
             // Sapphire keeps it a hair below, measured 0.0014 at low latitudes
             wpQc = fmin(wpQc, wpQf - 0.0014f);
-            wpKc  = (-0.26492f * wpQf + 2.12857f) * wpQf - 1.41696f + wpDa;
-            wpVoC = (1.30695f * wpQf - 1.38378f) * wpQf + 0.94917f + wpDb * wpSa;
+            wpKc  = wpZa * wpCT - wpDs;
+            wpVoC = -wpZa * wpSa + wpOf;
             float wpIn = rsqrt(1.0f + wpQc * wpQc);
             wpSC = wpIn; wpCC = wpQc * wpIn;
             if (wpLat < 0.0f) { wpSC = -wpSC; wpVoC = -wpVoC; }   // mirrored for negative latitude
