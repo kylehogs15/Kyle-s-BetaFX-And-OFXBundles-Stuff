@@ -1,0 +1,122 @@
+// ============================================================================
+//  Edgerunners Spin [Method By Meowhogs]
+// ----------------------------------------------------------------------------
+//  kFloat0 : progress, 0 -> 1. Keyframe it linearly from 0 to 1 over the
+//            length of the effect (the reference clips are 206 frames at 60 fps).
+//  kFloat1 : 0 = method 1 (Edgerunners_Spin: spins faster and faster into the
+//                zoomed-out middle, then slows back down)
+//            1 = method 2 (Edgerunners_Spin_V2: spins fast early and late, and
+//                slows right down through the zoomed-out middle)
+//            Values in between blend the two timings.
+//  kFloat2 : motion blur, 0 -> 1 (default 0.50). The shutter is centred on the
+//            current frame (half before, half after), so the blur never trails
+//            behind the motion. 0.50 = a quarter-frame shutter (90 degrees),
+//            1.00 = half a frame (180 degrees).
+//
+//  The image is repeated on a flat plane seen through a long-lens camera.
+//  The plane spins smoothly on its vertical axis, 10 full turns in total,
+//  passing edge-on at the moments measured from the reference clips.
+//  Meanwhile the tiles shrink at a constant rate to about 0.11x at the
+//  middle and grow back at the same rate, while the camera rolls about
+//  42 degrees clockwise, then everything returns to rest.
+// ============================================================================
+
+// ---- tweakables ------------------------------------------------------------
+#define ES_DURATION_FRAMES 206.0f // frames over which kFloat0 goes 0 -> 1
+#define ES_FOCAL           8.0f   // camera distance in half-heights (lower = stronger perspective, more black)
+#define ES_MIN_SCALE       0.11f  // tile size at the middle (1 = full frame)
+#define ES_ROLL_DEG       -42.0f  // camera roll at the middle, in degrees (negative = clockwise)
+#define ES_SHUTTER_FRAMES  0.5f   // shutter length in frames when kFloat2 = 1
+#define ES_SAMPLES         24     // motion-blur samples (more = smoother, slower)
+// ----------------------------------------------------------------------------
+
+// Spin curves: at frame esX (of the 206-frame reference) the plane has turned
+// esY half-turns; esM is the slope there. The plane is edge-on at every .5.
+float esX1[22] = {0.0f, 19.38f, 34.5f, 45.47f, 54.8f, 63.15f, 70.98f, 78.36f, 85.54f, 92.45f, 99.37f, 106.26f, 113.15f, 120.15f, 127.27f, 134.76f, 142.55f, 150.93f, 160.2f, 171.19f, 186.31f, 205.0f};
+float esM1[22] = {0.0f, 0.045969f, 0.078648f, 0.099169f, 0.11347f, 0.12374f, 0.13161f, 0.13739f, 0.142f, 0.14461f, 0.14482f, 0.14514f, 0.144f, 0.14165f, 0.13698f, 0.13094f, 0.12385f, 0.1136f, 0.099433f, 0.078565f, 0.046445f, 0.0f};
+float esX2[22] = {0.0f, 13.5f, 25.3f, 33.7f, 40.7f, 47.7f, 54.7f, 61.7f, 69.3f, 77.7f, 88.7f, 116.5f, 127.7f, 136.3f, 143.7f, 150.7f, 157.7f, 164.7f, 172.3f, 180.5f, 191.5f, 205.0f};
+float esM2[22] = {0.0f, 0.06089f, 0.1019f, 0.131f, 0.1429f, 0.1429f, 0.1429f, 0.1372f, 0.1253f, 0.105f, 0.06344f, 0.06263f, 0.1028f, 0.1257f, 0.139f, 0.1429f, 0.1429f, 0.1372f, 0.1268f, 0.1064f, 0.06397f, 0.0f};
+float esY[22]  = {0.0f, 0.5f, 1.5f, 2.5f, 3.5f, 4.5f, 5.5f, 6.5f, 7.5f, 8.5f, 9.5f, 10.5f, 11.5f, 12.5f, 13.5f, 14.5f, 15.5f, 16.5f, 17.5f, 18.5f, 19.5f, 20.0f};
+
+float esW = (float)p_Width;
+float esH = (float)p_Height;
+float esAspect = esW / esH;
+
+// Screen position in half-height units, origin at the centre.
+float esSX = ((float)x + 0.5f - 0.5f * esW) / (0.5f * esH);
+float esSY = ((float)y + 0.5f - 0.5f * esH) / (0.5f * esH);
+
+float esProg   = clamp(kFloat0, 0.0f, 1.0f);
+float esMethod = clamp(kFloat1, 0.0f, 1.0f);
+float esBlur   = clamp(kFloat2, 0.0f, 1.0f);
+
+// Shutter length in progress units, centred on the current frame.
+float esShutter = esBlur * ES_SHUTTER_FRAMES / ES_DURATION_FRAMES;
+int   esN = (esBlur > 0.0f) ? ES_SAMPLES : 1;
+
+float4 esAcc = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
+
+for (int esI = 0; esI < esN; esI++) {
+    float esT = esProg;
+    if (esN > 1) esT += esShutter * (((float)esI + 0.5f) / (float)esN - 0.5f);
+
+    // Position on the 206-frame reference timeline (kFloat0 = frame / 206).
+    float esF = clamp(esT * ES_DURATION_FRAMES, 0.0f, 205.0f);
+    esT = esF / 205.0f;
+
+    // 0 at the start and end, 1 at the middle
+    float esU = 1.0f - fabs(2.0f * esT - 1.0f);
+
+    // --- spin angle: smooth curve through the measured edge-on moments ---------
+    float esA1 = 20.0f, esA2 = 20.0f;
+    for (int esK = 0; esK < 21; esK++) {
+        if (esF >= esX1[esK] && esF <= esX1[esK + 1]) {
+            float esL = esX1[esK + 1] - esX1[esK];
+            float esS = (esF - esX1[esK]) / esL, esS2 = esS * esS, esS3 = esS2 * esS;
+            esA1 = (2.0f*esS3 - 3.0f*esS2 + 1.0f) * esY[esK] + (esS3 - 2.0f*esS2 + esS) * esL * esM1[esK]
+                 + (-2.0f*esS3 + 3.0f*esS2) * esY[esK + 1] + (esS3 - esS2) * esL * esM1[esK + 1];
+        }
+        if (esF >= esX2[esK] && esF <= esX2[esK + 1]) {
+            float esL = esX2[esK + 1] - esX2[esK];
+            float esS = (esF - esX2[esK]) / esL, esS2 = esS * esS, esS3 = esS2 * esS;
+            esA2 = (2.0f*esS3 - 3.0f*esS2 + 1.0f) * esY[esK] + (esS3 - 2.0f*esS2 + esS) * esL * esM2[esK]
+                 + (-2.0f*esS3 + 3.0f*esS2) * esY[esK + 1] + (esS3 - esS2) * esL * esM2[esK + 1];
+        }
+    }
+    float esSpin = mix(esA1, esA2, esMethod) * M_PI_F;   // half-turns -> radians
+
+    // --- zoom-out (tile size): straight-line V, like the scale reference --------
+    float esScale = mix(1.0f, ES_MIN_SCALE, esU);
+
+    // --- camera roll (measured from the reference: grows with the square) ----------
+    float esRoll = ES_ROLL_DEG * esU * esU * (M_PI_F / 180.0f);
+    float esCR = cos(esRoll), esSR = sin(esRoll);
+    float esRX =  esCR * esSX + esSR * esSY;
+    float esRY = -esSR * esSX + esCR * esSY;
+
+    // --- intersect the ray with the spinning plane --------------------------------
+    // Camera at the origin looking down +Z; plane centre at (0,0,F);
+    // plane normal (sin a, 0, cos a), plane X axis (cos a, 0, -sin a), Y axis (0,1,0).
+    float esCS = cos(esSpin), esSN = sin(esSpin);
+    float esDen = esRX * esSN + ES_FOCAL * esCS;
+    float esLam = (fabs(esDen) > 1e-6f) ? (ES_FOCAL * esCS / esDen) : -1.0f;
+
+    float4 esCol = (float4)(0.0f, 0.0f, 0.0f, 1.0f);   // behind the plane = black
+    if (esLam > 0.0f && esLam < 4000.0f) {
+        float esPU = esLam * esRX * esCS - (esLam * ES_FOCAL - ES_FOCAL) * esSN;
+        float esPV = esLam * esRY;
+
+        // Repeat the image (one tile = the whole frame at scale 1).
+        float esTU = esPU / (2.0f * esAspect * esScale) + 0.5f;
+        float esTV = esPV / (2.0f * esScale) + 0.5f;
+        esTU -= floor(esTU);
+        esTV -= floor(esTV);
+
+        kReadIndex = (float2)(fmin(esTU * esW, esW - 1.0f), fmin(esTV * esH, esH - 1.0f));
+        kRead();
+        esCol = kOutput;
+    }
+    esAcc += esCol;
+}
+
+kOutput = esAcc / (float)esN;
