@@ -1,0 +1,40 @@
+// Alight Motion Pinch/Bulge for the BetaFX Custom OpenCL Kernel
+// Curves measured from Alight Motion screen-recording frames.
+//
+// kFloat0 = Center X   (pixels from the middle, + = right)        default 0
+// kFloat1 = Center Y   (pixels from the middle, + = down, like AM) default 0
+// kFloat2 = Intensity  (-1 = pinch ... +1 = bulge)                 default -0.90
+// kFloat3 = Radius     (1.0 = half the image width)                default 0.300
+
+float W = (float)p_Width;
+float H = (float)p_Height;
+
+float2 c   = (float2)(W * 0.5f + kFloat0, H * 0.5f - kFloat1);
+float  R   = fabs(kFloat3) * W * 0.5f;
+float  amt = clamp(kFloat2, -1.0f, 1.0f);
+
+float2 p   = (float2)((float)x, (float)y);
+float2 dlt = p - c;
+float  r   = length(dlt);
+float2 src = p;
+
+if (R > 0.0f && r < R) {
+    float d = r / R;                 // 0 at center, 1 at radius edge
+    float q;                         // new distance, as a fraction of R
+    if (amt < 0.0f) {
+        // Pinch: pushes samples outward, collapses the middle into a star
+        q = d + 0.557f * (-amt) * pow(1.0f - d, 1.31f);
+    } else {
+        // Bulge: magnifies the middle (up to about 4x at intensity 1)
+        q = d * (1.0f - 0.754f * amt * (1.0f - pow(d, 3.17f)));
+    }
+    float2 dir = (r > 0.0001f) ? dlt / r : (float2)(0.0f, 0.0f);
+    src = c + dir * (q * R);
+}
+
+// Clamp to edges: reads outside the image repeat the border pixels
+src.x = clamp(src.x, 0.0f, W - 1.0f);
+src.y = clamp(src.y, 0.0f, H - 1.0f);
+
+kReadIndex = src;
+kRead();
