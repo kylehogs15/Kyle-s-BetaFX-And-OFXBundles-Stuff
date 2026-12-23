@@ -1,0 +1,88 @@
+/* ==================================================================
+   Insect Vision - BetaFX Custom OpenCL Kernel
+   Set the BetaFX sliders to the Ignite Insect Vision (Default) values:
+     kFloat0 = Center X   = 0.00   (offset from the middle: 0 = centered,
+     kFloat1 = Center Y   = 0.00    -0.5 = left/bottom edge, 0.5 = right/top edge)
+     kFloat2 = Rotation   = 0.00   (degrees)
+     kFloat3 = Lens Size  = 0.07
+     kFloat4 = Zoom       = 0.20
+     kFloat5 = Iris Bulge = 1.50
+     kFloat6 = Wrap       = 3      (0 Transparent, 1 Clamp, 2 Repeat, 3 Reflect)
+   With all sliders at 0 the image stays normal (effect off).
+   Iris Bulge 0 is treated as 1 (flat lenses).
+   ================================================================== */
+float ivCenterX = kFloat0;
+float ivCenterY = kFloat1;
+float ivRotation = kFloat2;
+float ivLensSize = kFloat3;
+float ivZoom = kFloat4;
+float ivIrisBulge = kFloat5;
+float ivWrap = kFloat6;
+
+/* the effect is off (normal image) while Lens Size or Zoom is 0 */
+int ivActive = (ivLensSize > 0.0f && ivZoom > 0.0f) ? 1 : 0;
+ivLensSize = fmax(ivLensSize, 0.001f);
+ivZoom = fmax(ivZoom, 0.001f);
+if (ivIrisBulge <= 0.0f) { ivIrisBulge = 1.0f; }
+int ivWrapMode = (int)(ivWrap + 0.5f);
+
+float ivW = (float)p_Width;
+float ivH = (float)p_Height;
+
+/* position relative to Center, in pixels (0 = middle of the image) */
+float2 ivCtr = (float2)((0.5f + ivCenterX) * ivW, (0.5f + ivCenterY) * ivH);
+float2 ivP = (float2)((float)x, (float)y) - ivCtr;
+
+/* rotate the lens grid */
+float ivAng = ivRotation * 0.0174532925f;
+float ivCa = cos(ivAng);
+float ivSa = sin(ivAng);
+float2 ivPr = (float2)(ivCa * ivP.x + ivSa * ivP.y, -ivSa * ivP.x + ivCa * ivP.y);
+
+/* hexagonal lens grid */
+float ivS = ivLensSize * ivW * 1.1143f;  /* lens spacing matched to Ignite */
+float2 ivR = (float2)(ivS, ivS * 1.7320508f);
+float2 ivHalf = ivR * 0.5f;
+float2 ivA = ivPr - ivR * floor(ivPr / ivR) - ivHalf;
+float2 ivQ = ivPr - ivHalf;
+float2 ivB = ivQ - ivR * floor(ivQ / ivR) - ivHalf;
+float2 ivGv = (dot(ivA, ivA) < dot(ivB, ivB)) ? ivA : ivB;
+float2 ivCell = ivPr - ivGv;
+
+/* iris bulge inside each lens */
+/* lens distance: round near the lens centre, hexagon-shaped at the edge
+   (0 at the centre, 1 at the edge) */
+float2 ivAg = fabs(ivGv);
+float ivRh = fmax(ivAg.x, ivAg.x * 0.5f + ivAg.y * 0.8660254f) / (ivS * 0.5f);
+float ivRc = length(ivGv) / (ivS * 0.5f);
+float ivWt = ivRh * ivRh;
+float ivRad = ivRc * (1.0f - ivWt) + ivRh * ivWt;
+/* iris bulge: centre magnified by Iris Bulge, edge unchanged */
+float ivRr = fmin(ivRad, 1.0f);
+float ivBulge = 0.0f;
+if (ivRad > 0.0f) { ivBulge = (ivRr / (1.0f + (ivIrisBulge - 1.0f) * (1.0f - ivRr * ivRr))) / ivRad; }
+float2 ivSrc = ivCell + (ivGv * ivBulge) / ivZoom;
+
+/* rotate back to image space */
+float2 ivSp = (float2)(ivCa * ivSrc.x - ivSa * ivSrc.y, ivSa * ivSrc.x + ivCa * ivSrc.y) + ivCtr;
+
+/* wrap */
+float ivAlpha = 1.0f;
+if (ivWrapMode == 2) {
+  ivSp.x = ivSp.x - ivW * floor(ivSp.x / ivW);
+  ivSp.y = ivSp.y - ivH * floor(ivSp.y / ivH);
+} else if (ivWrapMode >= 3) {
+  float ivMx = ivSp.x - 2.0f * ivW * floor(ivSp.x / (2.0f * ivW));
+  float ivMy = ivSp.y - 2.0f * ivH * floor(ivSp.y / (2.0f * ivH));
+  ivSp.x = (ivMx < ivW) ? ivMx : (2.0f * ivW - ivMx);
+  ivSp.y = (ivMy < ivH) ? ivMy : (2.0f * ivH - ivMy);
+} else if (ivWrapMode <= 0) {
+  if (ivSp.x < 0.0f || ivSp.y < 0.0f || ivSp.x > ivW - 1.0f || ivSp.y > ivH - 1.0f) { ivAlpha = 0.0f; }
+}
+ivSp.x = clamp(ivSp.x, 0.0f, ivW - 1.0f);
+ivSp.y = clamp(ivSp.y, 0.0f, ivH - 1.0f);
+
+if (ivActive == 0) { ivSp = (float2)((float)x, (float)y); ivAlpha = 1.0f; }
+kReadIndex = ivSp;
+kRead();
+kOutput.w = kOutput.w * ivAlpha;
