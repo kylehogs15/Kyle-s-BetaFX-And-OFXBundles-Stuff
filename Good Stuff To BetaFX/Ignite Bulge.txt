@@ -1,0 +1,104 @@
+/* ===== IGNITE BULGE for BetaFX Custom OpenCL Kernel =====
+   0,1 Center X,Y (0.5, 0.5)     2 Bulge -10..10 (1)      3 Radius 0..1.39 (0.28)
+   4 Plateau 0..99.9 (0)         5 Wrap 0 No, 1 Tile, 2 Reflect
+   6 Shape 0 Circle, .25 Tri, .33 Square, .46 Penta, .50 Hexa, .65 Hepta, .82 Octa, .94 Nona, 1 Deca
+   7,8 Scale X,Y 0.2..5 (1, 1)   9 Rotation 0..360 (0)    10 Curvature -8..50 (0)
+   11 Pinch 0.01..25 (1)         12 Shift 0.01..0.99 (0.5) */
+
+/* If the triangle points UP at Rotation 0, change 1.0f to -1.0f */
+const float yUp = 1.0f;
+
+const float W = (float)p_Width;
+const float H = (float)p_Height;
+const float bulge = clamp(kFloat2, -10.0f, 10.0f);
+const float radius = clamp(kFloat3, 0.0f, 1.39f) * H;
+const float plateau = clamp(kFloat4, 0.0f, 99.9f) * 0.01f;
+const int wrapMode = (int)(clamp(kFloat5, 0.0f, 2.0f) + 0.5f);
+const float curv = clamp(kFloat10, -8.0f, 50.0f);
+const float pinch = clamp(kFloat11, 0.01f, 25.0f);
+const float shift = clamp(kFloat12, 0.01f, 0.99f);
+
+int sides = 0;
+if (kFloat6 > 0.125f) sides = 3;
+if (kFloat6 > 0.290f) sides = 4;
+if (kFloat6 > 0.395f) sides = 5;
+if (kFloat6 > 0.480f) sides = 6;
+if (kFloat6 > 0.575f) sides = 7;
+if (kFloat6 > 0.735f) sides = 8;
+if (kFloat6 > 0.880f) sides = 9;
+if (kFloat6 > 0.970f) sides = 10;
+
+const float2 ctr = (float2)(kFloat0 * W, (yUp > 0.0f ? kFloat1 : 1.0f - kFloat1) * H);
+const float2 d = (float2)((float)x + 0.5f, (float)y + 0.5f) - ctr;
+const float2 e = d / (float2)(clamp(kFloat7, 0.2f, 5.0f), clamp(kFloat8, 0.2f, 5.0f));
+const float dist = length(e);
+
+/* t: 0 at the center, 1 at the edge of the shape */
+float t = (radius > 0.0f) ? dist / radius : 1.0f;
+
+if (sides > 0 && t > 0.0f && t < 1.0f) {
+    const float seg = 2.0f * M_PI_F / (float)sides;
+    const float apo = cos(0.5f * seg);
+    const float amount = curv * (curv < 0.0f ? 1.1f : 0.55f);
+
+    /* outline radius in the direction of this pixel */
+    float a = (atan2(-e.x, -e.y * yUp) - radians(kFloat9)) / seg;
+    a = a - floor(a);
+    float v = (a < shift) ? 0.5f * a / shift : 0.5f + 0.5f * (a - shift) / (1.0f - shift);
+    float bump = sin(0.5f * M_PI_F * (1.0f - pow(fabs(2.0f * v - 1.0f), pinch)));
+    const float outline = apo / cos((a - 0.5f) * seg) * fmax(1.0f + amount * bump, 0.5f);
+
+    /* average and maximum radius of the whole outline */
+    float avg = 0.0f;
+    float top = 1.0f;
+    for (int i = 0; i < 24; i++) {
+        const float s = ((float)i + 0.5f) / 24.0f;
+        bump = sin(0.5f * M_PI_F * (1.0f - pow(1.0f - s, pinch)));
+        const float g = apo * fmax(1.0f + amount * bump, 0.5f);
+        const float r1 = g / cos((s * shift - 0.5f) * seg);
+        const float r2 = g / cos((0.5f - s * (1.0f - shift)) * seg);
+        avg += (r1 * shift + r2 * (1.0f - shift)) / 24.0f;
+        top = fmax(top, fmax(r1, r2));
+    }
+    const float edge = fmax(outline / top, 0.0001f);
+    t = pow(clamp(t / edge, 0.0f, 1.0f), 1.0f / (edge * avg));
+}
+
+/* falloff and magnification */
+t = clamp((t - plateau) / (1.0f - plateau), 0.0f, 1.0f);
+const float fall = 1.0f - t * t * (3.0f - 2.0f * t);
+const float zoom = (bulge >= 0.0f) ? 1.0f + bulge : 1.0f / (1.0f - bulge);
+const float2 src = ctr + d / (1.0f + (zoom - 1.0f) * fall) - 0.5f;
+
+/* bilinear sampling with wrap */
+const float2 base = floor(src);
+const float2 fr = src - base;
+float4 sum = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
+for (int j = 0; j < 4; j++) {
+    const int ox = j & 1;
+    const int oy = j >> 1;
+    const float weight = (ox ? fr.x : 1.0f - fr.x) * (oy ? fr.y : 1.0f - fr.y);
+    int px = (int)base.x + ox;
+    int py = (int)base.y + oy;
+    bool inside = (px >= 0 && py >= 0 && px < p_Width && py < p_Height);
+    if (!inside && wrapMode == 1) {
+        px = ((px % p_Width) + p_Width) % p_Width;
+        py = ((py % p_Height) + p_Height) % p_Height;
+        inside = true;
+    }
+    if (!inside && wrapMode == 2) {
+        const int w2 = 2 * p_Width;
+        const int h2 = 2 * p_Height;
+        px = ((px % w2) + w2) % w2;
+        py = ((py % h2) + h2) % h2;
+        if (px >= p_Width) px = w2 - 1 - px;
+        if (py >= p_Height) py = h2 - 1 - py;
+        inside = true;
+    }
+    if (inside && weight > 0.0f) {
+        kReadIndex = (float2)((float)px, (float)py);
+        kRead();
+        sum += kOutput * weight;
+    }
+}
+kOutput = sum;
