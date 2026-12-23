@@ -1,0 +1,32 @@
+// Ignite Tile for BetaFX Custom OpenCL Kernel
+// kFloat0 = Scale (min 0.01, max 1.00, default 0.35)
+// an untouched slider (exactly 0) uses the 0.35 default
+
+float tileScale = (kFloat0 == 0.0f) ? 0.35f : clamp(kFloat0, 0.01f, 1.0f);
+float2 res = (float2)((float)p_Width, (float)p_Height);
+
+// scale around the centre of the frame, then repeat
+float2 uv = ((float2)((float)x, (float)y) + 0.5f - res * 0.5f) / tileScale + res * 0.5f;
+uv = uv - floor(uv / res) * res - 0.5f;
+
+// bilinear sample, clamped so tile edges stay clean
+float2 last = res - 1.0f;
+uv = clamp(uv, (float2)(0.0f, 0.0f), last);
+float2 p0 = floor(uv);
+float2 p1 = min(p0 + 1.0f, last);
+float2 f = uv - p0;
+
+kReadIndex = p0;
+kRead()
+float4 c00 = kOutput;
+kReadIndex = (float2)(p1.x, p0.y);
+kRead()
+float4 c10 = kOutput;
+kReadIndex = (float2)(p0.x, p1.y);
+kRead()
+float4 c01 = kOutput;
+kReadIndex = p1;
+kRead()
+float4 c11 = kOutput;
+
+kOutput = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
