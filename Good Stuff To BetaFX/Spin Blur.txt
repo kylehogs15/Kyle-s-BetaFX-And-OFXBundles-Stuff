@@ -1,0 +1,29 @@
+/* SPIN BLUR for BetaFX Custom OpenCL Kernel
+   KFLOAT0 = Spin Amount: 0 = off, 20 = default look, higher = stronger */
+float amount = clamp(kFloat0, 0.0f, 360.0f);
+
+/* 1 unit = 1 degree of total spin */
+float arc = radians(amount);
+
+float2 maxPos = (float2)(p_Width - 1, p_Height - 1);
+float2 center = maxPos * 0.5f;
+float2 offs = (float2)(x, y) - center;
+
+/* about one sample per pixel of travel, up to 256 */
+int samples = clamp((int)ceil(length(offs) * arc) + 1, 1, 256);
+float4 sum = (float4)(0.0f);
+
+for (int i = 0; i < samples; i++) {
+    float a = arc * (((float)i + 0.5f) / (float)samples - 0.5f);
+    float s = sin(a);
+    float c = cos(a);
+    float2 pos = center + (float2)(offs.x * c - offs.y * s, offs.x * s + offs.y * c);
+
+    /* hold the edge pixels so the corners don't go black */
+    kReadIndex = clamp(pos, (float2)(0.0f), maxPos);
+
+    kRead();
+    sum += kOutput;
+}
+
+kOutput = sum / (float)samples;
