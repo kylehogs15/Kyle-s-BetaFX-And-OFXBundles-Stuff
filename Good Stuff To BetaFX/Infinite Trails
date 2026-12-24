@@ -1,0 +1,52 @@
+/* Infinite Trails - BetaFX Custom OpenCL Kernel
+   Float 0: keyframe 0 to 1 */
+
+const float copyScale = 0.8f;   /* size of each copy relative to the one before it */
+const float maxSpin   = 25.0f;  /* degrees added per copy at Float 0 = 1, negative reverses */
+const float maxZoom   = 10.0f;  /* zoom of the copies at Float 0 = 1 (bottom layer stays put) */
+const int   aa        = 2;      /* antialiasing: 1 = fastest, 2 = smooth, 3 = smoothest */
+
+float amt = clamp(kFloat0, 0.0f, 1.0f);
+amt = amt * amt;                /* ease in; delete this line for a linear response */
+
+const float zoom = mix(1.0f, maxZoom, amt);
+const float spin = radians(maxSpin) * amt;
+const float2 halfRes = (float2)(p_Width, p_Height) * 0.5f;
+const float shrink = -log(copyScale);
+/* past this copy the whole frame is smaller than a pixel */
+const int lastCopy = (int)ceil(log(zoom * (float)p_Width) / shrink);
+
+float4 total = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
+
+for (int s = 0; s < aa * aa; s++) {
+    float2 jitter = ((float2)(s % aa, s / aa) + 0.5f) / (float)aa;
+    float2 p = (float2)(x, y) + jitter - halfRes;
+
+    /* smallest copy that could still reach this pixel */
+    float reach = log(zoom * length(halfRes) / fmax(length(p), 0.001f)) / shrink;
+    int n = clamp((int)floor(reach), 0, lastCopy);
+
+    float4 acc = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
+    float cover = 0.0f;
+
+    /* smallest copy is on top, so walk outwards until the pixel is filled */
+    for (; n >= 0 && cover < 0.999f; n--) {
+        /* copy 0 is the bottom layer: the original frame, never zoomed */
+        float size = n == 0 ? 1.0f : zoom * pow(copyScale, (float)n);
+        float a = spin * (float)n;
+        float ca = cos(a);
+        float sa = sin(a);
+        float2 q = (float2)(ca * p.x - sa * p.y, sa * p.x + ca * p.y) / size;
+
+        if (fabs(q.x) <= halfRes.x && fabs(q.y) <= halfRes.y) {
+            kReadIndex = clamp(q + halfRes - 0.5f, (float2)(0.0f, 0.0f), (float2)(p_Width - 1, p_Height - 1));
+            kRead();
+            float alpha = kOutput.w > 1.0f ? kOutput.w / 255.0f : kOutput.w;
+            acc += kOutput * (1.0f - cover);
+            cover += clamp(alpha, 0.0f, 1.0f) * (1.0f - cover);
+        }
+    }
+    total += acc;
+}
+
+kOutput = total / (float)(aa * aa);
