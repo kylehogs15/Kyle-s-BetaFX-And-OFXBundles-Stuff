@@ -1,0 +1,29 @@
+/* AVS4YOU Resample. KFLOAT0 = Count (1 to 16), KFLOAT1 = Zoom Fade (0 to 1) */
+float avCount = clamp(floor(kFloat0 + 0.5f), 1.0f, 16.0f);
+float avFade = clamp(kFloat1, 0.0f, 1.0f);
+float avTiles = avCount / (avCount - avFade * (avCount - 1.0f));
+
+float avSX = ((float)x + 0.5f - (float)p_Width * 0.5f) * avTiles + (float)p_Width * 0.5f - 0.5f;
+float avSY = ((float)y + 0.5f - (float)p_Height * 0.5f) * avTiles + (float)p_Height * 0.5f - 0.5f;
+float avTX = avSX - floor(avSX);
+float avTY = avSY - floor(avSY);
+
+int avX0 = (((int)floor(avSX)) % p_Width + p_Width) % p_Width;
+int avY0 = (((int)floor(avSY)) % p_Height + p_Height) % p_Height;
+int avX1 = (avX0 + 1) % p_Width;
+int avY1 = (avY0 + 1) % p_Height;
+
+kReadIndex = (float2)((float)avX0, (float)avY0);
+kRead();
+float4 avA = kOutput;
+kReadIndex = (float2)((float)avX1, (float)avY0);
+kRead();
+float4 avB = kOutput;
+kReadIndex = (float2)((float)avX0, (float)avY1);
+kRead();
+float4 avC = kOutput;
+kReadIndex = (float2)((float)avX1, (float)avY1);
+kRead();
+float4 avD = kOutput;
+
+kOutput = mix(mix(avA, avB, avTX), mix(avC, avD, avTX), avTY);
