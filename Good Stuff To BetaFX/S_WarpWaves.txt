@@ -1,0 +1,87 @@
+// S_WarpWaves [BetaFX Edition]
+//
+//            parameter        default   range
+// kFloat0  = Amplitude         0.1      0 .. 2 (slider)
+// kFloat1  = Frequency         8        0.1 and up
+// kFloat2  = Angle             45       degrees
+// kFloat3  = Displace Angle    90       degrees, relative to Angle
+// kFloat4  = Phase Start       0        in wave cycles
+// kFloat5  = Phase Speed       0        in wave cycles per second
+// kFloat6  = Z Dist            1        0.001 and up (above 1 zooms out)
+// kFloat7  = Wrap X            2        0 = No, 1 = Tile, 2 = Reflect
+// kFloat8  = Wrap Y            2        0 = No, 1 = Tile, 2 = Reflect
+// kFloat9  = Filter            0        0 = off, 1 = on
+//
+// Type the default column into the boxes, then save it as a preset.
+
+// set to 1 if the waves lean the wrong way (host sends rows top to bottom)
+const int flipY = 0;
+
+// every value is used exactly as shown in its box
+float amp     = kFloat0;
+float freq    = kFloat1;
+float ang     = kFloat2;
+float dispAng = kFloat3;
+float phStart = kFloat4;
+float phSpeed = kFloat5;
+float zDist   = kFloat6;
+float wrapXf  = kFloat7;
+float wrapYf  = kFloat8;
+float filt    = kFloat9;
+
+zDist = fmax(zDist, 0.001f);
+const int wrapX = clamp((int)floor(wrapXf + 0.5f), 0, 2);
+const int wrapY = clamp((int)floor(wrapYf + 0.5f), 0, 2);
+const int ss = filt >= 0.5f ? 4 : 1;
+
+const float W = (float)p_Width;
+const float H = (float)p_Height;
+const float ySign = flipY ? -1.0f : 1.0f;
+
+const float a = radians(ang);
+const float d = radians(ang + dispAng);
+const float2 waveDir = (float2)(cos(a), sin(a));
+const float2 dispDir = (float2)(cos(d), sin(d));
+
+float cycles = phStart + phSpeed * kTime;
+cycles -= floor(cycles);
+
+float4 sum = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
+
+for (int j = 0; j < ss; j++)
+{
+    for (int i = 0; i < ss; i++)
+    {
+        // centred coordinates, half the frame width = 1, y up
+        float2 p;
+        p.x = ((float)x + ((float)i + 0.5f) / (float)ss - 0.5f * W) / (0.5f * W);
+        p.y = ((float)y + ((float)j + 0.5f) / (float)ss - 0.5f * H) / (0.5f * W) * ySign;
+        p *= zDist;
+
+        float ph = freq * dot(p, waveDir) - cycles;
+        p += dispDir * (amp * sin(6.28318530718f * (ph - floor(ph))));
+
+        // back to 0..1 across the frame
+        float u = 0.5f * p.x + 0.5f;
+        float v = 0.5f * p.y * ySign * W / H + 0.5f;
+
+        int inside = 1;
+        if (wrapX == 0) { if (u < 0.0f || u > 1.0f) inside = 0; }
+        else if (wrapX == 1) { u -= floor(u); }
+        else { u = u - 2.0f * floor(0.5f * u); u = 1.0f - fabs(1.0f - u); }
+
+        if (wrapY == 0) { if (v < 0.0f || v > 1.0f) inside = 0; }
+        else if (wrapY == 1) { v -= floor(v); }
+        else { v = v - 2.0f * floor(0.5f * v); v = 1.0f - fabs(1.0f - v); }
+
+        if (inside)
+        {
+            kReadIndex = (float2)(clamp(u * W - 0.5f, 0.0f, W - 1.0f),
+                                  clamp(v * H - 0.5f, 0.0f, H - 1.0f));
+            kRead();
+            sum += kOutput;
+        }
+    }
+}
+
+kOutput = sum / (float)(ss * ss);
