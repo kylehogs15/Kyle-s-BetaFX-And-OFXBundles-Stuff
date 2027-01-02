@@ -53,8 +53,10 @@
 //  they slide along the measured path (no camera maths per sample), and when
 //  the prep node is present (Filter on or off) the mip pyramid fills the gaps
 //  between taps, so at most 6 taps are needed instead of 12.
-//  Motion Blur Samples replaces those limits: samples are then placed about one
-//  output pixel apart until the chosen number is reached.
+//  Motion Blur Samples replaces those limits: samples are then placed one to
+//  two output pixels apart until the chosen number is reached. From 8 samples up a
+//  fast loop is used that reads one pixel per sample instead of four; the sample
+//  positions are scattered so that the average still comes out smooth.
 //  Do not use kBuffer3 in another BetaFX node while motion blur is on
 //  (kBuffer0-2 are used by the Filter prep node).
 // =====================================================================
@@ -440,7 +442,7 @@ for (int wpIt = 0; wpIt < wpTotal; wpIt++) {
                     float wpPer = (wpPyr == 1) ? 8.0f : 2.5f;
                     int   wpMaxT = (wpPyr == 1) ? 6 : 12;
                     if (wpUser > 0) {
-                        // chosen sample count: about 1 px apart, measured along the real
+                        // chosen sample count: about 1-2 px apart, measured along the real
                         // direction of motion (matters near the horizon)
                         wpPer = 1.0f; wpMaxT = wpUser;
                         float wpDet = wpJ1x * wpJ2y - wpJ1y * wpJ2x;
@@ -451,12 +453,16 @@ for (int wpIt = 0; wpIt < wpTotal; wpIt++) {
                             float wpOY = (wpDY * wpJ1x - wpDX * wpJ1y) / wpDet;
                             wpPxl += sqrt(wpOX * wpOX + wpOY * wpOY);
                         }
-                        wpMove = wpPxl;
+                        // every 2 output px, but not finer than the source pixels; where the
+                        // picture is shrunk and there is no mip pyramid, up to every 1 px
+                        float wpSrc = wpM1 + wpM2;
+                        wpMove = fmin(0.5f * wpPxl, wpSrc);
+                        if (wpPyr == 0 || wpFilter == 1) wpMove = fmin(wpPxl, fmax(wpMove, 0.5f * wpSrc));
                     }
                     wpT = isfinite(wpMove) ? (int)clamp(ceil(wpMove / wpPer), 1.0f, (float)wpMaxT) : wpMaxT;
                     if (isfinite(wpMove)) wpStepSrc = (wpM1 + wpM2) / (float)wpT;
                 } else if (wpMOK[0] == 1 || wpMOK[1] == 1 || wpMOK[2] == 1) {
-                    wpT = (wpUser > 0) ? wpUser : ((wpPyr == 1) ? 6 : 8);   // plane edge / horizon passes through this pixel
+                    wpT = (wpUser > 0) ? min(wpUser, 16) : ((wpPyr == 1) ? 6 : 8);   // plane edge / horizon passes through this pixel
                 }
             }
 
@@ -486,6 +492,68 @@ for (int wpIt = 0; wpIt < wpTotal; wpIt++) {
             if (wpT > 1 && wpMOK[0] == 1 && wpMOK[1] == 1 && wpMOK[2] == 1 &&
                 wpMCe[0] == wpMCe[1] && wpMCe[0] == wpMCe[2]) wpPath = 1;
             wpTotal = 3 + wpT * wpN * wpN;
+
+            // ---------- fast motion blur loop (Motion Blur Samples, 8 or more) ----------
+            if (wpPath == 1 && wpUser > 0 && wpT >= 8) {
+                // mip level covers the gap between samples; the footprint's long axis
+                // is covered by scattering the samples over it
+                int wpK = 0;
+                if (wpPyr == 1) {
+                    float wpWidth = wpStepSrc;
+                    if (wpFilter == 1) wpWidth = fmax(wpWidth, fmax(fmin(wpL1, wpL2), 0.25f * fmax(wpL1, wpL2)));
+                    wpK = (wpWidth > 1.0f) ? (int)clamp(floor(log2(wpWidth) + 0.5f), 0.0f, (float)wpL) : 0;
+                }
+                int   wpKW = (wpK == 0) ? p_Width  : wpLvW[wpK];
+                int   wpKH = (wpK == 0) ? p_Height : wpLvH[wpK];
+                int   wpKO = (wpK == 0) ? 0 : wpPOff + wpLvO[wpK];
+                float wpSc = 1.0f / (float)(1 << wpK);
+                float wpTe = (float)(1 << wpK);          // texel size in source pixels
+                float wpFt = (wpFilter == 1) ? 1.0f : 0.0f;
+                float wpF1x = wpJ1x * wpFt, wpF1y = wpJ1y * wpFt, wpF2x = wpJ2x * wpFt, wpF2y = wpJ2y * wpFt;
+                // path: position = A + u * (B + u * C)
+                float wpBX = 0.5f * (wpMSX[2] - wpMSX[1]), wpCX = 0.5f * (wpMSX[1] + wpMSX[2]) - wpMSX[0];
+                float wpBY = 0.5f * (wpMSY[2] - wpMSY[1]), wpCY = 0.5f * (wpMSY[1] + wpMSY[2]) - wpMSY[0];
+                float wpPrX = (wpWrapX == 2) ? 2.0f * wpW : wpW, wpPrY = (wpWrapY == 2) ? 2.0f * wpH : wpH;
+                float wpIPX = 1.0f / wpPrX, wpIPY = 1.0f / wpPrY;
+                float wpIT = 2.0f / (float)wpT;
+                for (int wpTs = 0; wpTs < wpT; wpTs++) {
+                    float wpFi = (float)wpTs + 0.5f;
+                    float wpU = wpFi * wpIT - 1.0f;
+                    // evenly scattered offsets: the average of single reads equals a smooth read
+                    float wpO1 = wpFi * 0.7548777f; wpO1 -= floor(wpO1) + 0.5f;
+                    float wpO2 = wpFi * 0.5698403f; wpO2 -= floor(wpO2) + 0.5f;
+                    float wpXq = wpMSX[0] + wpU * (wpBX + wpU * wpCX) + wpO1 * wpTe;
+                    float wpYq = wpMSY[0] + wpU * (wpBY + wpU * wpCY) + wpO2 * wpTe;
+                    if (wpFilter == 1) {
+                        float wpO3 = wpFi * 0.4142136f; wpO3 -= floor(wpO3) + 0.5f;
+                        float wpO4 = wpFi * 0.2360680f; wpO4 -= floor(wpO4) + 0.5f;
+                        wpXq += wpF1x * wpO3 + wpF2x * wpO4;
+                        wpYq += wpF1y * wpO3 + wpF2y * wpO4;
+                    }
+                    if (wpWrapX != 0) {
+                        wpXq -= wpPrX * floor(wpXq * wpIPX);
+                        if (wpXq >= wpW && wpWrapX == 2) wpXq = wpPrX - wpXq;
+                    } else if (wpXq < 0.0f || wpXq >= wpW) continue;
+                    if (wpWrapY != 0) {
+                        wpYq -= wpPrY * floor(wpYq * wpIPY);
+                        if (wpYq >= wpH && wpWrapY == 2) wpYq = wpPrY - wpYq;
+                    } else if (wpYq < 0.0f || wpYq >= wpH) continue;
+                    int wpI = clamp((int)(wpXq * wpSc), 0, wpKW - 1);
+                    int wpJj = clamp((int)(wpYq * wpSc), 0, wpKH - 1);
+                    if (wpK == 0) {
+                        kReadIndex.x = (float)wpI;
+                        kReadIndex.y = (float)wpJj;
+                        kRead();
+                        wpAccR += kOutput.x; wpAccG += kOutput.y; wpAccB += kOutput.z; wpAccA += kOutput.w;
+                    } else {
+                        int wpPi = wpKO + (wpJj * wpKW + wpI) * 4;
+                        wpAccR += wpPB[wpPi]; wpAccG += wpPB[wpPi + 1]; wpAccB += wpPB[wpPi + 2]; wpAccA += wpPB[wpPi + 3];
+                    }
+                }
+                wpAccR *= wpFadeC; wpAccG *= wpFadeC; wpAccB *= wpFadeC; wpAccA *= wpFadeC;
+                wpN = 1;
+                wpTotal = 0;   // done, skip the general sample loop
+            }
         }
         continue;
     }
