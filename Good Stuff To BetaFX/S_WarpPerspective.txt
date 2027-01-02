@@ -29,7 +29,10 @@
 //  14      Wide Zoom            -1 .. 1  (default 0 = no change)
 //                                         -1 = narrow lens from far away (flat look)
 //                                          1 = very wide lens from close up
-//  15      unused
+//  15      Motion Blur Samples  0 = automatic (up to 12, or 6 with the prep node)
+//                                         1 .. 256 = most samples per pixel; raise it
+//                                         if fast motion shows separate copies.
+//                                         16-32 normal, 64-128 very fast (slower)
 //  Crop Left/Right/Top/Bottom are not included.
 //
 //  Wrap Above Horizon: the ceiling is a second plane whose tilt, height and
@@ -50,6 +53,8 @@
 //  they slide along the measured path (no camera maths per sample), and when
 //  the prep node is present (Filter on or off) the mip pyramid fills the gaps
 //  between taps, so at most 6 taps are needed instead of 12.
+//  Motion Blur Samples replaces those limits: samples are then placed about one
+//  output pixel apart until the chosen number is reached.
 //  Do not use kBuffer3 in another BetaFX node while motion blur is on
 //  (kBuffer0-2 are used by the Filter prep node).
 // =====================================================================
@@ -63,6 +68,7 @@ int   wpMirror = (kFloat9  > 0.5f) ? 1 : 0;
 int   wpFilter = (kFloat10 > 0.5f) ? 1 : 0;
 float wpFade   = kFloat11;
 float wpAmt    = clamp(kFloat12, 0.0f, 1.0f);
+int   wpUser   = (int)clamp(round(kFloat15), 0.0f, 256.0f);   // blur samples, 0 = automatic
 
 // current camera values: lat, swing, roll (degrees), zDist (raw), lens, shiftX, shiftY
 float wpCur[7];
@@ -433,10 +439,24 @@ for (int wpIt = 0; wpIt < wpTotal; wpIt++) {
                     // next one, so taps can be ~6 px apart; without it ~2.5 px
                     float wpPer = (wpPyr == 1) ? 8.0f : 2.5f;
                     int   wpMaxT = (wpPyr == 1) ? 6 : 12;
+                    if (wpUser > 0) {
+                        // chosen sample count: about 1 px apart, measured along the real
+                        // direction of motion (matters near the horizon)
+                        wpPer = 1.0f; wpMaxT = wpUser;
+                        float wpDet = wpJ1x * wpJ2y - wpJ1y * wpJ2x;
+                        float wpPxl = 0.0f;
+                        for (int wpI = 1; wpI < 3; wpI++) {
+                            float wpDX = wpMSX[wpI] - wpMSX[0], wpDY = wpMSY[wpI] - wpMSY[0];
+                            float wpOX = (wpDX * wpJ2y - wpDY * wpJ2x) / wpDet;
+                            float wpOY = (wpDY * wpJ1x - wpDX * wpJ1y) / wpDet;
+                            wpPxl += sqrt(wpOX * wpOX + wpOY * wpOY);
+                        }
+                        wpMove = wpPxl;
+                    }
                     wpT = isfinite(wpMove) ? (int)clamp(ceil(wpMove / wpPer), 1.0f, (float)wpMaxT) : wpMaxT;
                     if (isfinite(wpMove)) wpStepSrc = (wpM1 + wpM2) / (float)wpT;
                 } else if (wpMOK[0] == 1 || wpMOK[1] == 1 || wpMOK[2] == 1) {
-                    wpT = (wpPyr == 1) ? 6 : 8;   // plane edge / horizon passes through this pixel
+                    wpT = (wpUser > 0) ? wpUser : ((wpPyr == 1) ? 6 : 8);   // plane edge / horizon passes through this pixel
                 }
             }
 
@@ -446,7 +466,7 @@ for (int wpIt = 0; wpIt < wpTotal; wpIt++) {
                     float wpMaj = fmax(wpL1, wpL2), wpMin = fmin(wpL1, wpL2);
                     if (wpL1 >= wpL2) { wpMjX = wpJ1x; wpMjY = wpJ1y; } else { wpMjX = wpJ2x; wpMjY = wpJ2y; }
                     wpNA = (wpMaj > 1.0f) ? (int)clamp(ceil(wpMaj / fmax(wpMin, 0.000001f)), 1.0f, 4.0f) : 1;
-                    while (wpNA > 1 && wpNA * wpT > 6) wpNA--;
+                    while (wpNA > 1 && wpNA * wpT > max(6, 2 * wpUser)) wpNA--;
                     float wpWidth = fmax(fmax(wpMaj / (float)wpNA, wpMin), wpStepSrc);
                     wpLod = (wpWidth > 1.0f) ? log2(wpWidth) : 0.0f;
                 } else {
